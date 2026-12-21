@@ -1,0 +1,24 @@
+# Dependencies & build output
+node_modules/
+dist/
+dev-dist/
+.vite/
+public/pdfjs/
+
+# Stamp files & real documents (NEVER commit real school stamps, signatures, or docs)
+*.stamp.svg
+!samples/sample.stamp.svg
+*.pdf
+*.jpg
+*.jpeg
+*.png
+!public/*.png
+!public/**/*.png
+*.doc
+*.docx
+
+# Local env & OS files
+.env
+.env.*
+.DS_Store
+Thumbs.db

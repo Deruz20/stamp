@@ -1,0 +1,7 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 512 512" role="img" aria-label="Jiddah Stamp">
+  <rect width="512" height="512" rx="96" fill="#0a9847" />
+  <ellipse cx="256" cy="256" rx="188" ry="126" fill="none" stroke="#ffffff" stroke-width="18" />
+  <ellipse cx="256" cy="256" rx="154" ry="92" fill="none" stroke="#ffffff" stroke-width="6" stroke-dasharray="14 10" />
+  <rect x="132" y="232" width="248" height="48" rx="10" fill="#ffffff" />
+  <rect x="156" y="248" width="200" height="16" rx="6" fill="#0a9847" />
+</svg>
