@@ -1,19 +1,100 @@
 import './style.css';
 import { formatStampDate, todayLocalIso } from './lib/date';
+import {
+  buildStampedFileName,
+  canShareFilesInBrowser,
+  isWordDocument,
+  shareExportedFile,
+  splitFileName,
+  triggerBlobDownload,
+} from './lib/export-file';
+import { computePdfOverlayBox, DEFAULT_STAMP_MM, MAX_STAMP_MM, MIN_STAMP_MM } from './lib/pdf-coords';
+import {
+  exportStampedPdf,
+  openPdfSession,
+  renderPdfPageToCanvas,
+  type LoadedPdfSession,
+} from './lib/pdf-engine';
 import { getSavedStamp, removeStamp, saveStamp } from './lib/stamp-store';
 import { inspectStampSvg, StampRenderCache } from './lib/stamp-svg';
-import type { SavedStampRecord } from './types';
+import type { OpenedDocument, PlacedStamp, SavedStampRecord } from './types';
 
 const appRoot = document.querySelector<HTMLDivElement>('#app')!;
 const renderCache = new StampRenderCache();
 
 let savedStamp: SavedStampRecord | null = null;
+let stampPreviewUrl = '';
 let selectedDateIso = todayLocalIso();
-let bannerMessage: { kind: 'error' | 'warn' | 'info'; text: string } | null = null;
+let defaultPdfMm = DEFAULT_STAMP_MM;
 
-function setBanner(kind: 'error' | 'warn' | 'info', text: string): void {
-  bannerMessage = { kind, text };
-  renderApp();
+let currentDoc: OpenedDocument | null = null;
+let pdfSession: LoadedPdfSession | null = null;
+let placedStamps: PlacedStamp[] = [];
+let selectedStampId: string | null = null;
+let undoStack: PlacedStamp[][] = [];
+let bannerMessage: { kind: 'error' | 'warn' | 'info'; text: string } | null = null;
+let isExporting = false;
+let liveAnnouncement = '';
+
+let pageObserver: IntersectionObserver | null = null;
+const renderedPages = new Set<number>();
+
+function esc(value: string): string {
+  return value
+    .replaceAll('&', '&amp;')
+    .replaceAll('<', '&lt;')
+    .replaceAll('>', '&gt;')
+    .replaceAll('"', '&quot;')
+    .replaceAll("'", '&#39;');
+}
+
+function clamp(val: number, min: number, max: number): number {
+  return Math.max(min, Math.min(max, val));
+}
+
+function pushUndoSnapshot(): void {
+  undoStack.push(placedStamps.map((s) => ({ ...s })));
+  if (undoStack.length > 50) undoStack.shift();
+}
+
+function announce(text: string): void {
+  liveAnnouncement = text;
+  const region = appRoot.querySelector<HTMLDivElement>('#live-region');
+  if (region) region.textContent = text;
+}
+
+function clearObserver(): void {
+  if (pageObserver) {
+    pageObserver.disconnect();
+    pageObserver = null;
+  }
+  renderedPages.clear();
+}
+
+async function closeCurrentDocument(): Promise<void> {
+  clearObserver();
+  if (pdfSession) {
+    await pdfSession.destroy();
+    pdfSession = null;
+  }
+  currentDoc = null;
+  placedStamps = [];
+  selectedStampId = null;
+  undoStack = [];
+}
+
+async function refreshStampPreview(): Promise<void> {
+  if (!savedStamp) {
+    stampPreviewUrl = '';
+    return;
+  }
+  const label = formatStampDate(selectedDateIso);
+  const rendered = await renderCache.getOrRender(
+    `${savedStamp.updatedAt}`,
+    savedStamp.svgText,
+    label,
+  );
+  stampPreviewUrl = rendered.objectUrl;
 }
 
 async function handleStampFile(file: File): Promise<void> {
@@ -32,10 +113,14 @@ async function handleStampFile(file: File): Promise<void> {
     renderCache.clear();
     savedStamp = record;
     bannerMessage = null;
-    await renderStampPreview();
+    await refreshStampPreview();
     renderApp();
   } catch (err) {
-    setBanner('error', err instanceof Error ? err.message : 'Could not import stamp file.');
+    bannerMessage = {
+      kind: 'error',
+      text: err instanceof Error ? err.message : 'Could not import stamp file.',
+    };
+    renderApp();
   }
 }
 
@@ -43,29 +128,367 @@ async function handleRemoveStamp(): Promise<void> {
   await removeStamp();
   renderCache.clear();
   savedStamp = null;
+  stampPreviewUrl = '';
+  placedStamps = [];
+  selectedStampId = null;
+  undoStack = [];
   bannerMessage = null;
   renderApp();
 }
 
-let previewUrl = '';
-async function renderStampPreview(): Promise<void> {
+async function handleDocumentFile(file: File): Promise<void> {
+  if (isWordDocument(file.name, file.type)) {
+    bannerMessage = {
+      kind: 'warn',
+      text: 'Save it as PDF first, then open it here.',
+    };
+    renderApp();
+    return;
+  }
+
+  const { baseName, extension } = splitFileName(file.name);
+  const isPdf = extension === 'pdf' || file.type === 'application/pdf';
+  if (!isPdf) {
+    bannerMessage = {
+      kind: 'error',
+      text: 'Unsupported file type. Open a PDF, JPG, or PNG.',
+    };
+    renderApp();
+    return;
+  }
+
+  try {
+    await closeCurrentDocument();
+    const rawBytes = new Uint8Array(await file.arrayBuffer());
+    const session = await openPdfSession(rawBytes);
+    pdfSession = session;
+    currentDoc = {
+      kind: 'pdf',
+      name: file.name,
+      baseName,
+      extension: 'pdf',
+      mimeType: 'application/pdf',
+    };
+    bannerMessage = session.isDigitallySigned
+      ? {
+          kind: 'warn',
+          text: 'This PDF has a digital signature. Stamping and saving will invalidate the signature.',
+        }
+      : null;
+    renderApp();
+  } catch (err) {
+    await closeCurrentDocument();
+    bannerMessage = {
+      kind: 'error',
+      text: err instanceof Error ? err.message : 'Could not open PDF document.',
+    };
+    renderApp();
+  }
+}
+
+function getSelectedStamp(): PlacedStamp | undefined {
+  return placedStamps.find((s) => s.id === selectedStampId);
+}
+
+async function placeStampOnPage(pageIndex: number, normCenterX: number, normCenterY: number): Promise<void> {
   if (!savedStamp) {
-    previewUrl = '';
+    bannerMessage = { kind: 'warn', text: 'Import a stamp (.stamp.svg) first.' };
+    renderApp();
     return;
   }
   const dateLabel = formatStampDate(selectedDateIso);
-  const rendered = await renderCache.getOrRender(
-    `${savedStamp.updatedAt}`,
-    savedStamp.svgText,
+  await renderCache.getOrRender(`${savedStamp.updatedAt}`, savedStamp.svgText, dateLabel);
+
+  pushUndoSnapshot();
+  const id = `stamp-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`;
+  const newStamp: PlacedStamp = {
+    id,
+    pageIndex,
+    normCenterX: clamp(normCenterX, 0.02, 0.98),
+    normCenterY: clamp(normCenterY, 0.02, 0.98),
+    sizeValue: defaultPdfMm,
+    dateIso: selectedDateIso,
     dateLabel,
+  };
+  placedStamps.push(newStamp);
+  selectedStampId = id;
+  announce(`Placed stamp dated ${dateLabel} on page ${pageIndex + 1}`);
+  renderApp();
+}
+
+function deleteSelectedStamp(): void {
+  if (!selectedStampId) return;
+  const target = getSelectedStamp();
+  if (!target) return;
+  pushUndoSnapshot();
+  placedStamps = placedStamps.filter((s) => s.id !== selectedStampId);
+  selectedStampId = placedStamps.at(-1)?.id ?? null;
+  announce(`Deleted stamp dated ${target.dateLabel}`);
+  renderApp();
+}
+
+function undoLastChange(): void {
+  const prev = undoStack.pop();
+  if (!prev) return;
+  placedStamps = prev;
+  if (selectedStampId && !placedStamps.some((s) => s.id === selectedStampId)) {
+    selectedStampId = placedStamps.at(-1)?.id ?? null;
+  }
+  announce('Undid last stamp change');
+  renderApp();
+}
+
+async function exportCurrentDocument(shareAfter: boolean): Promise<void> {
+  if (!currentDoc || !savedStamp || !pdfSession || placedStamps.length === 0 || isExporting) return;
+  isExporting = true;
+  renderApp();
+
+  try {
+    const outBytes = await exportStampedPdf(pdfSession, placedStamps, savedStamp, renderCache);
+    const outBlob = new Blob([outBytes.buffer as ArrayBuffer], { type: 'application/pdf' });
+    const outName = buildStampedFileName(currentDoc.name, 'pdf');
+
+    if (shareAfter) {
+      await shareExportedFile(outBlob, outName, 'application/pdf');
+    } else {
+      triggerBlobDownload(outBlob, outName);
+      bannerMessage = {
+        kind: 'info',
+        text: `Saved ${outName}`,
+      };
+    }
+  } catch (err) {
+    bannerMessage = {
+      kind: 'error',
+      text: err instanceof Error ? err.message : 'Failed to save stamped PDF.',
+    };
+  } finally {
+    isExporting = false;
+    renderApp();
+  }
+}
+
+function renderPdfStage(stageEl: HTMLElement): void {
+  if (!pdfSession || !savedStamp) return;
+  clearObserver();
+
+  const aspectRatio = savedStamp.viewBoxHeight / savedStamp.viewBoxWidth;
+  const containerWidth = Math.min(stageEl.clientWidth || 780, 780);
+
+  for (const pageMeta of pdfSession.pages) {
+    const pageAspect = pageMeta.heightPt / pageMeta.widthPt;
+    const frame = document.createElement('div');
+    frame.className = 'page-frame';
+    frame.dataset.pageIndex = String(pageMeta.pageIndex);
+    frame.style.aspectRatio = `${pageMeta.widthPt} / ${pageMeta.heightPt}`;
+
+    const canvas = document.createElement('canvas');
+    frame.appendChild(canvas);
+
+    const badge = document.createElement('span');
+    badge.className = 'page-badge';
+    badge.textContent = `Page ${pageMeta.pageNumber} / ${pdfSession.numPages}`;
+    frame.appendChild(badge);
+
+    // Click/tap page to place stamp
+    frame.addEventListener('click', (event) => {
+      if ((event.target as HTMLElement).closest('.stamp-overlay')) return;
+      const rect = frame.getBoundingClientRect();
+      if (rect.width <= 0 || rect.height <= 0) return;
+      const nx = (event.clientX - rect.left) / rect.width;
+      const ny = (event.clientY - rect.top) / rect.height;
+      void placeStampOnPage(pageMeta.pageIndex, nx, ny);
+    });
+
+    // Render stamps on this page
+    const pageStamps = placedStamps.filter((s) => s.pageIndex === pageMeta.pageIndex);
+    for (const stamp of pageStamps) {
+      const box = computePdfOverlayBox(
+        stamp.normCenterX,
+        stamp.normCenterY,
+        stamp.sizeValue,
+        aspectRatio,
+        pageMeta.widthPt,
+        pageMeta.heightPt,
+      );
+
+      const overlay = document.createElement('div');
+      overlay.className = `stamp-overlay${stamp.id === selectedStampId ? ' selected' : ''}`;
+      overlay.tabIndex = 0;
+      overlay.setAttribute('role', 'button');
+      overlay.setAttribute(
+        'aria-label',
+        `Stamp ${stamp.dateLabel} on page ${pageMeta.pageNumber}. Drag or use arrow keys to move.`,
+      );
+      overlay.style.left = `${box.leftFrac * 100}%`;
+      overlay.style.top = `${box.topFrac * 100}%`;
+      overlay.style.width = `${box.widthFrac * 100}%`;
+      overlay.style.height = `${box.heightFrac * 100}%`;
+
+      const img = document.createElement('img');
+      const cached = renderCache.getCached(`${savedStamp.updatedAt}`, stamp.dateLabel);
+      if (cached) {
+        img.src = cached.objectUrl;
+      } else {
+        void renderCache
+          .getOrRender(`${savedStamp.updatedAt}`, savedStamp.svgText, stamp.dateLabel)
+          .then((res) => {
+            img.src = res.objectUrl;
+          });
+      }
+      img.alt = '';
+      overlay.appendChild(img);
+
+      const tag = document.createElement('span');
+      tag.className = 'stamp-date-tag';
+      tag.textContent = stamp.dateLabel;
+      overlay.appendChild(tag);
+
+      // Pointer drag (prevents page scroll via touch-action: none + capture)
+      let dragging = false;
+      let moved = false;
+      let startX = 0;
+      let startY = 0;
+      let startCenterX = stamp.normCenterX;
+      let startCenterY = stamp.normCenterY;
+      let preDragSnapshot: PlacedStamp[] | null = null;
+
+      overlay.addEventListener('pointerdown', (e) => {
+        if (e.pointerType === 'mouse' && e.button !== 0) return;
+        e.stopPropagation();
+        selectedStampId = stamp.id;
+        preDragSnapshot = placedStamps.map((s) => ({ ...s }));
+        startX = e.clientX;
+        startY = e.clientY;
+        startCenterX = stamp.normCenterX;
+        startCenterY = stamp.normCenterY;
+        dragging = true;
+        moved = false;
+        overlay.setPointerCapture(e.pointerId);
+      });
+
+      overlay.addEventListener('pointermove', (e) => {
+        if (!dragging || !overlay.hasPointerCapture(e.pointerId)) return;
+        const rect = frame.getBoundingClientRect();
+        if (rect.width <= 0 || rect.height <= 0) return;
+        const dx = e.clientX - startX;
+        const dy = e.clientY - startY;
+        if (!moved && Math.hypot(dx, dy) < 3) return;
+        moved = true;
+        overlay.classList.add('dragging');
+        stamp.normCenterX = clamp(startCenterX + dx / rect.width, 0.02, 0.98);
+        stamp.normCenterY = clamp(startCenterY + dy / rect.height, 0.02, 0.98);
+
+        const updatedBox = computePdfOverlayBox(
+          stamp.normCenterX,
+          stamp.normCenterY,
+          stamp.sizeValue,
+          aspectRatio,
+          pageMeta.widthPt,
+          pageMeta.heightPt,
+        );
+        overlay.style.left = `${updatedBox.leftFrac * 100}%`;
+        overlay.style.top = `${updatedBox.topFrac * 100}%`;
+      });
+
+      const endDrag = () => {
+        if (!dragging) return;
+        dragging = false;
+        overlay.classList.remove('dragging');
+        if (moved && preDragSnapshot) {
+          undoStack.push(preDragSnapshot);
+          if (undoStack.length > 50) undoStack.shift();
+          announce(`Moved stamp dated ${stamp.dateLabel}`);
+        } else {
+          renderApp();
+        }
+        preDragSnapshot = null;
+      };
+
+      overlay.addEventListener('pointerup', endDrag);
+      overlay.addEventListener('pointercancel', endDrag);
+      overlay.addEventListener('lostpointercapture', endDrag);
+
+      overlay.addEventListener('click', (e) => {
+        e.stopPropagation();
+      });
+
+      overlay.addEventListener('keydown', (e) => {
+        const step = e.shiftKey ? 0.002 : 0.01;
+        let dx = 0;
+        let dy = 0;
+        if (e.key === 'ArrowLeft') dx = -step;
+        else if (e.key === 'ArrowRight') dx = step;
+        else if (e.key === 'ArrowUp') dy = -step;
+        else if (e.key === 'ArrowDown') dy = step;
+        else if (e.key === 'Delete' || e.key === 'Backspace') {
+          e.preventDefault();
+          selectedStampId = stamp.id;
+          deleteSelectedStamp();
+          return;
+        } else {
+          return;
+        }
+        e.preventDefault();
+        pushUndoSnapshot();
+        stamp.normCenterX = clamp(stamp.normCenterX + dx, 0.02, 0.98);
+        stamp.normCenterY = clamp(stamp.normCenterY + dy, 0.02, 0.98);
+        announce(`Moved stamp dated ${stamp.dateLabel}`);
+        renderApp();
+      });
+
+      frame.appendChild(overlay);
+    }
+
+    stageEl.appendChild(frame);
+
+    // Ensure aspect height holds cleanly even before canvas paints
+    void pageAspect;
+  }
+
+  // Visible-page lazy renderer + distant-page memory eviction
+  pageObserver = new IntersectionObserver(
+    (entries) => {
+      for (const entry of entries) {
+        const frame = entry.target as HTMLElement;
+        const pageIndex = Number(frame.dataset.pageIndex);
+        const pageMeta = pdfSession?.pages[pageIndex];
+        const canvas = frame.querySelector<HTMLCanvasElement>('canvas');
+        if (!pageMeta || !canvas) continue;
+
+        if (entry.isIntersecting) {
+          if (!renderedPages.has(pageIndex)) {
+            renderedPages.add(pageIndex);
+            const width = Math.max(300, Math.min(frame.clientWidth || containerWidth, 780));
+            void renderPdfPageToCanvas(pageMeta, canvas, width);
+          }
+        } else if (renderedPages.has(pageIndex)) {
+          // Evict distant offscreen canvases to protect low-RAM phones on long PDFs
+          const viewportMid = window.innerHeight / 2;
+          const rect = entry.boundingClientRect;
+          if (Math.abs(rect.top + rect.height / 2 - viewportMid) > window.innerHeight * 3) {
+            renderedPages.delete(pageIndex);
+            canvas.width = 0;
+            canvas.height = 0;
+          }
+        }
+      }
+    },
+    { rootMargin: '300px 0px' },
   );
-  previewUrl = rendered.objectUrl;
+
+  stageEl.querySelectorAll<HTMLElement>('.page-frame').forEach((el) => pageObserver?.observe(el));
 }
 
 function renderApp(): void {
   const dateLabel = formatStampDate(selectedDateIso);
+  const selectedStamp = getSelectedStamp();
+  const activeMm = selectedStamp ? selectedStamp.sizeValue : defaultPdfMm;
+  const showShare = currentDoc !== null && canShareFilesInBrowser(currentDoc.mimeType);
+
   appRoot.innerHTML = `
     <div class="app-shell">
+      <div id="live-region" class="visually-hidden" aria-live="polite">${esc(liveAnnouncement)}</div>
       <header class="topbar">
         <div class="brand">
           <img src="./icon.svg" alt="" />
@@ -76,46 +499,190 @@ function renderApp(): void {
             ${savedStamp ? 'Change stamp' : 'Import stamp'}
           </label>
           <input id="stamp-file-input" class="visually-hidden" type="file" accept=".svg,image/svg+xml" />
+          ${
+            savedStamp
+              ? `<label class="btn btn-sm btn-primary" for="doc-file-input">${currentDoc ? 'Open another' : 'Open PDF / Image'}</label>
+                 <input id="doc-file-input" class="visually-hidden" type="file" accept=".pdf,.jpg,.jpeg,.png,.doc,.docx,application/pdf,image/jpeg,image/png" />`
+              : ''
+          }
         </div>
       </header>
-      ${bannerMessage ? `<div class="banner banner-${bannerMessage.kind}" role="status"><span>${bannerMessage.text}</span></div>` : ''}
+
+      ${
+        savedStamp
+          ? `<div class="date-bar">
+              <div class="date-group">
+                <label for="stamp-date-input" class="status-meta">Date:</label>
+                <input id="stamp-date-input" class="date-input" type="date" value="${esc(selectedDateIso)}" />
+                <span class="date-pill">${esc(dateLabel)}</span>
+              </div>
+              <div class="date-group">
+                <button id="undo-btn" type="button" class="btn btn-sm" ${undoStack.length === 0 ? 'disabled' : ''}>Undo</button>
+                ${selectedStamp ? '<button id="apply-date-btn" type="button" class="btn btn-sm" title="Apply current date to selected stamp">Set selected date</button>' : ''}
+                ${selectedStamp ? '<button id="delete-btn" type="button" class="btn btn-sm btn-danger">Delete</button>' : ''}
+              </div>
+            </div>`
+          : ''
+      }
+
+      ${bannerMessage ? `<div class="banner banner-${bannerMessage.kind}" role="status"><span>${esc(bannerMessage.text)}</span></div>` : ''}
+
       <main class="main-area">
-        <section class="card">
-          <h2>${savedStamp ? `Saved stamp: ${savedStamp.name}` : '1. Import your stamp file'}</h2>
-          <p>${savedStamp ? `Saved on this device. Date preview: ${dateLabel}` : 'Choose a .stamp.svg file. It stays saved on your device.'}</p>
-          ${previewUrl ? `<img src="${previewUrl}" alt="Stamp preview for ${dateLabel}" style="max-width: 240px; height: auto;" />` : ''}
-          <div style="display:flex; gap:8px; flex-wrap:wrap;">
-            <input id="stamp-date-input" type="date" value="${selectedDateIso}" class="btn btn-sm" aria-label="Stamp date" />
-            ${savedStamp ? '<button id="remove-stamp-btn" type="button" class="btn btn-sm btn-danger">Remove stamp</button>' : ''}
-          </div>
-        </section>
+        ${
+          !currentDoc
+            ? `<div class="setup-grid">
+                <section class="card">
+                  <h2>${savedStamp ? `Saved stamp: ${esc(savedStamp.name)}` : '1. Import your stamp file'}</h2>
+                  <p>${savedStamp ? `Saved on this device (${esc(dateLabel)}). You can replace or remove it anytime.` : 'Import a .stamp.svg file. It stays saved on your device in IndexedDB.'}</p>
+                  ${stampPreviewUrl ? `<div class="stamp-preview-box"><img src="${stampPreviewUrl}" alt="Stamp preview for ${esc(dateLabel)}" /></div>` : ''}
+                  <div style="display:flex; gap:8px; flex-wrap:wrap;">
+                    <label class="btn btn-sm ${savedStamp ? '' : 'btn-primary'}" for="stamp-file-input-card">
+                      ${savedStamp ? 'Replace stamp' : 'Choose .stamp.svg'}
+                    </label>
+                    <input id="stamp-file-input-card" class="visually-hidden" type="file" accept=".svg,image/svg+xml" />
+                    ${savedStamp ? '<button id="remove-stamp-btn" type="button" class="btn btn-sm btn-danger">Remove stamp</button>' : ''}
+                  </div>
+                </section>
+                <section class="card">
+                  <h2>2. Open a PDF or image</h2>
+                  <p>Select a PDF, JPG, or PNG from your device. Documents stay completely offline on your device.</p>
+                  <div>
+                    <label class="btn btn-sm ${savedStamp ? 'btn-primary' : ''}" for="doc-file-input-card">Open PDF / JPG / PNG</label>
+                    <input id="doc-file-input-card" class="visually-hidden" type="file" accept=".pdf,.jpg,.jpeg,.png,.doc,.docx,application/pdf,image/jpeg,image/png" />
+                  </div>
+                </section>
+              </div>`
+            : `<p class="stage-hint">Tap a page to place the stamp (${esc(dateLabel)}). Drag to move.</p>
+               <div id="document-stage" class="document-stage"></div>`
+        }
       </main>
+
+      ${
+        currentDoc
+          ? `<footer class="bottom-dock">
+              <div class="dock-row">
+                <div class="slider-wrap">
+                  <label for="size-slider">Size: <span id="size-readout">${activeMm} mm</span></label>
+                  <input id="size-slider" type="range" min="${MIN_STAMP_MM}" max="${MAX_STAMP_MM}" step="1" value="${activeMm}" />
+                </div>
+                <div class="topbar-actions">
+                  <button id="save-btn" type="button" class="btn btn-primary" ${placedStamps.length === 0 || isExporting ? 'disabled' : ''}>
+                    ${isExporting ? 'Saving...' : 'Save'}
+                  </button>
+                  ${
+                    showShare
+                      ? `<button id="share-btn" type="button" class="btn" ${placedStamps.length === 0 || isExporting ? 'disabled' : ''}>Share</button>`
+                      : ''
+                  }
+                </div>
+              </div>
+            </footer>`
+          : ''
+      }
     </div>
   `;
 
-  const stampInput = appRoot.querySelector<HTMLInputElement>('#stamp-file-input');
-  stampInput?.addEventListener('change', () => {
-    const file = stampInput.files?.[0];
-    if (file) void handleStampFile(file);
-  });
+  for (const id of ['stamp-file-input', 'stamp-file-input-card']) {
+    const input = appRoot.querySelector<HTMLInputElement>(`#${id}`);
+    input?.addEventListener('change', () => {
+      const file = input.files?.[0];
+      if (file) void handleStampFile(file);
+    });
+  }
 
-  const dateInput = appRoot.querySelector<HTMLInputElement>('#stamp-date-input');
-  dateInput?.addEventListener('change', () => {
-    if (!dateInput.value) return;
-    selectedDateIso = dateInput.value;
-    void renderStampPreview().then(renderApp);
-  });
+  for (const id of ['doc-file-input', 'doc-file-input-card']) {
+    const input = appRoot.querySelector<HTMLInputElement>(`#${id}`);
+    input?.addEventListener('change', () => {
+      const file = input.files?.[0];
+      if (file) void handleDocumentFile(file);
+    });
+  }
 
-  const removeBtn = appRoot.querySelector<HTMLButtonElement>('#remove-stamp-btn');
-  removeBtn?.addEventListener('click', () => {
+  appRoot.querySelector<HTMLButtonElement>('#remove-stamp-btn')?.addEventListener('click', () => {
     void handleRemoveStamp();
   });
+
+  appRoot.querySelector<HTMLInputElement>('#stamp-date-input')?.addEventListener('change', (e) => {
+    const val = (e.currentTarget as HTMLInputElement).value;
+    if (!val) return;
+    selectedDateIso = val;
+    void refreshStampPreview().then(renderApp);
+  });
+
+  appRoot.querySelector<HTMLButtonElement>('#apply-date-btn')?.addEventListener('click', async () => {
+    const sel = getSelectedStamp();
+    if (!sel || !savedStamp) return;
+    const label = formatStampDate(selectedDateIso);
+    await renderCache.getOrRender(`${savedStamp.updatedAt}`, savedStamp.svgText, label);
+    pushUndoSnapshot();
+    sel.dateIso = selectedDateIso;
+    sel.dateLabel = label;
+    announce(`Updated selected stamp date to ${label}`);
+    renderApp();
+  });
+
+  appRoot.querySelector<HTMLButtonElement>('#delete-btn')?.addEventListener('click', deleteSelectedStamp);
+  appRoot.querySelector<HTMLButtonElement>('#undo-btn')?.addEventListener('click', undoLastChange);
+
+  const slider = appRoot.querySelector<HTMLInputElement>('#size-slider');
+  const sizeReadout = appRoot.querySelector<HTMLElement>('#size-readout');
+  let sliderUndoCaptured = false;
+
+  slider?.addEventListener('pointerdown', () => {
+    sliderUndoCaptured = false;
+  });
+
+  slider?.addEventListener('input', () => {
+    const mm = Number(slider.value);
+    defaultPdfMm = mm;
+    if (sizeReadout) sizeReadout.textContent = `${mm} mm`;
+
+    const sel = getSelectedStamp();
+    if (sel && pdfSession && savedStamp) {
+      if (!sliderUndoCaptured) {
+        pushUndoSnapshot();
+        sliderUndoCaptured = true;
+      }
+      sel.sizeValue = mm;
+      // Live resize DOM overlay without rebuilding entire document stage
+      const frame = appRoot.querySelector<HTMLElement>(`.page-frame[data-page-index="${sel.pageIndex}"]`);
+      const overlay = frame?.querySelector<HTMLElement>('.stamp-overlay.selected');
+      const pageMeta = pdfSession.pages[sel.pageIndex];
+      if (overlay && pageMeta) {
+        const box = computePdfOverlayBox(
+          sel.normCenterX,
+          sel.normCenterY,
+          mm,
+          savedStamp.viewBoxHeight / savedStamp.viewBoxWidth,
+          pageMeta.widthPt,
+          pageMeta.heightPt,
+        );
+        overlay.style.left = `${box.leftFrac * 100}%`;
+        overlay.style.top = `${box.topFrac * 100}%`;
+        overlay.style.width = `${box.widthFrac * 100}%`;
+        overlay.style.height = `${box.heightFrac * 100}%`;
+      }
+    }
+  });
+
+  appRoot.querySelector<HTMLButtonElement>('#save-btn')?.addEventListener('click', () => {
+    void exportCurrentDocument(false);
+  });
+
+  appRoot.querySelector<HTMLButtonElement>('#share-btn')?.addEventListener('click', () => {
+    void exportCurrentDocument(true);
+  });
+
+  const stage = appRoot.querySelector<HTMLElement>('#document-stage');
+  if (stage && currentDoc?.kind === 'pdf') {
+    renderPdfStage(stage);
+  }
 }
 
 async function init(): Promise<void> {
   savedStamp = await getSavedStamp();
   if (savedStamp) {
-    await renderStampPreview();
+    await refreshStampPreview();
   }
   renderApp();
 }
