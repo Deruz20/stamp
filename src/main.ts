@@ -94,6 +94,7 @@ let isUnlocking = false;
 let liveAnnouncement = '';
 let offlineReady = false;
 let pendingUpdateFn: (() => void) | null = null;
+let menuOpen = false;
 
 let bannerMessage: { kind: 'error' | 'warn' | 'info'; text: string } | null = null;
 let unlockError: string | null = null;
@@ -373,6 +374,7 @@ async function openDocumentNow(file: File): Promise<void> {
 }
 
 function handleDocumentFile(file: File): void {
+  menuOpen = false;
   guardUnsaved(() => {
     void openDocumentNow(file);
   });
@@ -384,6 +386,83 @@ function getSelectedStamp(): PlacedStamp | undefined {
 
 function getDefaultSizeForCurrentDoc(): number {
   return currentDoc?.kind === 'image' ? defaultImagePct : defaultPdfMm;
+}
+
+/**
+ * Updates stamp overlays & toolbar controls in-place without rebuilding `#document-stage`,
+ * preserving exact scroll position, focus, and rendered PDF canvases.
+ */
+function syncWorkspaceInPlace(): void {
+  if (!currentDoc || !savedStamp) return;
+
+  const isImage = currentDoc.kind === 'image';
+  const today = todayLocalIso();
+  const yesterday = yesterdayLocalIso();
+  const dateLabel = formatStampDate(selectedDateIso);
+  const sel = getSelectedStamp();
+  const unit = isImage ? '%' : ' mm';
+  const activeSize = Math.round(sel ? sel.sizeValue : getDefaultSizeForCurrentDoc());
+
+  // Sync date segmented controls & labels (desktop topbar + mobile dock)
+  appRoot.querySelectorAll<HTMLElement>('[data-role="date-today"]').forEach((el) => {
+    el.classList.toggle('active', selectedDateIso === today);
+  });
+  appRoot.querySelectorAll<HTMLElement>('[data-role="date-yest"]').forEach((el) => {
+    el.classList.toggle('active', selectedDateIso === yesterday);
+  });
+  appRoot.querySelectorAll<HTMLElement>('[data-role="date-pick"]').forEach((el) => {
+    el.classList.toggle('active', selectedDateIso !== today && selectedDateIso !== yesterday);
+  });
+  appRoot.querySelectorAll<HTMLElement>('[data-role="date-label"]').forEach((el) => {
+    el.textContent = dateLabel;
+  });
+  appRoot.querySelectorAll<HTMLInputElement>('[data-role="date-input"]').forEach((el) => {
+    el.value = selectedDateIso;
+  });
+
+  // Sync size sliders & readouts
+  appRoot.querySelectorAll<HTMLInputElement>('[data-role="size-slider"]').forEach((el) => {
+    el.value = String(activeSize);
+  });
+  appRoot.querySelectorAll<HTMLElement>('[data-role="size-readout"]').forEach((el) => {
+    el.textContent = `${activeSize}${unit}`;
+  });
+
+  // Sync undo / delete / save / share button states
+  appRoot.querySelectorAll<HTMLButtonElement>('[data-role="undo-btn"]').forEach((el) => {
+    el.disabled = undoStack.length === 0;
+  });
+  appRoot.querySelectorAll<HTMLButtonElement>('[data-role="delete-btn"]').forEach((el) => {
+    el.disabled = !sel;
+  });
+  appRoot.querySelectorAll<HTMLButtonElement>('[data-role="save-btn"]').forEach((el) => {
+    el.disabled = placedStamps.length === 0 || isExporting;
+    const span = el.querySelector('span');
+    if (span) span.textContent = isExporting ? 'Saving…' : 'Save';
+  });
+  appRoot.querySelectorAll<HTMLButtonElement>('[data-role="share-btn"]').forEach((el) => {
+    el.disabled = placedStamps.length === 0 || isExporting;
+  });
+
+  const hintEl = appRoot.querySelector<HTMLElement>('#stage-hint');
+  if (hintEl) {
+    hintEl.textContent =
+      placedStamps.length === 0
+        ? `Tap the page to place ${dateLabel}.`
+        : 'Drag to move · Arrow keys to nudge · Resize in toolbar';
+  }
+
+  // Re-sync overlays per page without touching <canvas> or scroll position
+  const frames = appRoot.querySelectorAll<HTMLElement>('.page-frame');
+  frames.forEach((frame) => {
+    const pageIndex = Number(frame.dataset.pageIndex ?? '0');
+    const w = isImage ? (imageSession?.width ?? 1) : (pdfSession?.pages[pageIndex]?.widthPt ?? 1);
+    const h = isImage ? (imageSession?.height ?? 1) : (pdfSession?.pages[pageIndex]?.heightPt ?? 1);
+    const pageLabel = isImage ? 'image' : `page ${pageIndex + 1}`;
+
+    frame.querySelectorAll('.stamp-overlay').forEach((node) => node.remove());
+    attachStampOverlays(frame, pageIndex, w, h, pageLabel);
+  });
 }
 
 async function placeStampAt(pageIndex: number, normX: number, normY: number): Promise<void> {
@@ -422,7 +501,7 @@ async function placeStampAt(pageIndex: number, normX: number, normY: number): Pr
   }
 
   announce(`Placed stamp dated ${dateLabel}`);
-  renderApp();
+  syncWorkspaceInPlace();
 }
 
 function findMostVisiblePageIndex(): number {
@@ -444,6 +523,7 @@ function findMostVisiblePageIndex(): number {
 }
 
 async function placeSamePlaceAsLastTime(): Promise<void> {
+  menuOpen = false;
   if (!lastPosition) return;
   const pageIdx = currentDoc?.kind === 'pdf' ? findMostVisiblePageIndex() : 0;
   await placeStampAt(pageIdx, lastPosition.normCenterX, lastPosition.normCenterY);
@@ -457,7 +537,6 @@ async function stampEveryPageConfirmed(): Promise<void> {
   const targetY = sel?.normCenterY ?? lastPosition?.normCenterY ?? 0.84;
   const sizeVal = defaultPdfMm;
 
-  // Use a small pool of 6 crisp natural-ink impressions so 100-page PDFs stamp fast & compactly
   const variantCount = settings.naturalInk ? Math.min(6, pdfSession.numPages) : 1;
   const variantSeeds: number[] = [];
   for (let v = 0; v < variantCount; v++) {
@@ -507,7 +586,7 @@ function undoLastChange(): void {
   }
   hasUnsavedChanges = placedStamps.length > 0;
   announce('Undid last stamp action');
-  renderApp();
+  syncWorkspaceInPlace();
 }
 
 function deleteSelectedStamp(): void {
@@ -517,7 +596,7 @@ function deleteSelectedStamp(): void {
   selectedStampId = placedStamps.at(-1)?.id ?? null;
   hasUnsavedChanges = placedStamps.length > 0;
   announce('Removed selected stamp');
-  renderApp();
+  syncWorkspaceInPlace();
 }
 
 async function buildExportPayload(): Promise<{ blob: Blob; fileName: string; mimeType: string }> {
@@ -561,7 +640,7 @@ async function buildExportPayload(): Promise<{ blob: Blob; fileName: string; mim
 async function handleSaveOrShare(mode: 'save' | 'share'): Promise<void> {
   if (placedStamps.length === 0 || isExporting) return;
   isExporting = true;
-  renderApp();
+  syncWorkspaceInPlace();
   try {
     const { blob, fileName, mimeType } = await buildExportPayload();
     if (mode === 'share') {
@@ -573,20 +652,23 @@ async function handleSaveOrShare(mode: 'save' | 'share'): Promise<void> {
       hasUnsavedChanges = false;
       bannerMessage = { kind: 'info', text: `Saved ${fileName}` };
     }
+    renderApp();
   } catch (err) {
     if (mode === 'share' && err instanceof Error && err.name === 'AbortError') {
       // User cancelled share sheet
     } else if (err instanceof Error && err.message.includes('too large')) {
       bannerMessage = { kind: 'error', text: err.message };
+      renderApp();
     } else {
       bannerMessage = {
         kind: 'error',
         text: friendlyErrorMessage(mode === 'share' ? 'share-failed' : 'save-failed'),
       };
+      renderApp();
     }
   } finally {
     isExporting = false;
-    renderApp();
+    syncWorkspaceInPlace();
   }
 }
 
@@ -688,10 +770,23 @@ function attachStampOverlays(
       overlay.setPointerCapture(e.pointerId);
       overlay.classList.add('dragging');
       selectedStampId = stamp.id;
+
+      // Update selection UI in-place without calling renderApp()
       appRoot.querySelectorAll('.stamp-overlay.selected').forEach((node) => {
         if (node !== overlay) node.classList.remove('selected');
       });
       overlay.classList.add('selected');
+      appRoot.querySelectorAll<HTMLButtonElement>('[data-role="delete-btn"]').forEach((btn) => {
+        btn.disabled = false;
+      });
+      const activeSize = Math.round(stamp.sizeValue);
+      const unit = currentDoc?.kind === 'image' ? '%' : ' mm';
+      appRoot.querySelectorAll<HTMLInputElement>('[data-role="size-slider"]').forEach((s) => {
+        s.value = String(activeSize);
+      });
+      appRoot.querySelectorAll<HTMLElement>('[data-role="size-readout"]').forEach((r) => {
+        r.textContent = `${activeSize}${unit}`;
+      });
 
       dragState = {
         pointerId: e.pointerId,
@@ -713,6 +808,9 @@ function attachStampOverlays(
       if (!dragState.moved && Math.hypot(dx, dy) > 3) {
         dragState.moved = true;
         pushUndoSnapshot();
+        appRoot.querySelectorAll<HTMLButtonElement>('[data-role="undo-btn"]').forEach((b) => {
+          b.disabled = false;
+        });
       }
       if (!dragState.moved) return;
 
@@ -737,7 +835,6 @@ function attachStampOverlays(
         }
         announce(`Moved stamp dated ${stamp.dateLabel}`);
       }
-      renderApp();
     };
 
     overlay.addEventListener('pointerup', endDrag);
@@ -768,8 +865,8 @@ function attachStampOverlays(
         lastPosition = { normCenterX: stamp.normCenterX, normCenterY: stamp.normCenterY };
         saveLastPosition(lastPosition);
       }
+      positionStampElement(overlay, stamp, pageWidthUnit, pageHeightUnit);
       announce(`Moved stamp dated ${stamp.dateLabel}`);
-      renderApp();
     });
 
     frame.appendChild(overlay);
@@ -780,21 +877,25 @@ function renderPdfStage(stageEl: HTMLElement): void {
   if (!pdfSession || !savedStamp) return;
   clearObserver();
 
-  const containerWidth = Math.min(stageEl.clientWidth || 780, 780);
+  const viewportRoot = appRoot.querySelector<HTMLElement>('.stage-viewport');
 
   for (const pageMeta of pdfSession.pages) {
     const frame = document.createElement('div');
     frame.className = 'page-frame';
     frame.dataset.pageIndex = String(pageMeta.pageIndex);
+    const aspect = pageMeta.widthPt / pageMeta.heightPt;
     frame.style.aspectRatio = `${pageMeta.widthPt} / ${pageMeta.heightPt}`;
+    frame.style.setProperty('--page-aspect', String(aspect));
 
     const canvas = document.createElement('canvas');
     frame.appendChild(canvas);
 
-    const badge = document.createElement('span');
-    badge.className = 'page-badge';
-    badge.textContent = `Page ${pageMeta.pageNumber} / ${pdfSession.numPages}`;
-    frame.appendChild(badge);
+    if (pdfSession.numPages > 1) {
+      const badge = document.createElement('span');
+      badge.className = 'page-badge';
+      badge.textContent = `${pageMeta.pageNumber} / ${pdfSession.numPages}`;
+      frame.appendChild(badge);
+    }
 
     frame.addEventListener('click', (event) => {
       if ((event.target as HTMLElement).closest('.stamp-overlay')) return;
@@ -828,13 +929,12 @@ function renderPdfStage(stageEl: HTMLElement): void {
         if (entry.isIntersecting) {
           if (!renderedPages.has(pageIndex)) {
             renderedPages.add(pageIndex);
-            const targetW = frame.clientWidth || containerWidth;
+            const targetW = frame.clientWidth || 720;
             void loadPdfEngine().then((pdfEngine) =>
               pdfEngine.renderPdfPageToCanvas(pageMeta, canvas, targetW),
             );
           }
         } else {
-          // Free off-screen canvases beyond 1.5x viewport height to keep RAM tiny on 100-page PDFs
           const viewportMid = window.innerHeight / 2;
           const rect = entry.boundingClientRect;
           if (Math.abs(rect.top + rect.height / 2 - viewportMid) > window.innerHeight * 1.8) {
@@ -845,7 +945,7 @@ function renderPdfStage(stageEl: HTMLElement): void {
         }
       }
     },
-    { rootMargin: '250px 0px' },
+    { root: viewportRoot, rootMargin: '250px 0px' },
   );
 
   stageEl.querySelectorAll<HTMLElement>('.page-frame').forEach((el) => pageObserver?.observe(el));
@@ -857,7 +957,9 @@ function renderImageStage(stageEl: HTMLElement): void {
   const frame = document.createElement('div');
   frame.className = 'page-frame';
   frame.dataset.pageIndex = '0';
+  const aspect = imageSession.width / imageSession.height;
   frame.style.aspectRatio = `${imageSession.width} / ${imageSession.height}`;
+  frame.style.setProperty('--page-aspect', String(aspect));
 
   const img = document.createElement('img');
   img.className = 'doc-image';
@@ -876,6 +978,24 @@ function renderImageStage(stageEl: HTMLElement): void {
 
   attachStampOverlays(frame, 0, imageSession.width, imageSession.height, 'image');
   stageEl.appendChild(frame);
+}
+
+function renderDateGroupHtml(): string {
+  const today = todayLocalIso();
+  const yesterday = yesterdayLocalIso();
+  const dateLabel = formatStampDate(selectedDateIso);
+  const isCustom = selectedDateIso !== today && selectedDateIso !== yesterday;
+  return `
+    <div class="seg-group" role="group" aria-label="Stamp date">
+      <button data-role="date-today" type="button" class="seg-btn${selectedDateIso === today ? ' active' : ''}">Today</button>
+      <button data-role="date-yest" type="button" class="seg-btn${selectedDateIso === yesterday ? ' active' : ''}">Yesterday</button>
+      <label data-role="date-pick" class="seg-btn date-pick-label${isCustom ? ' active' : ''}">
+        ${icons.calendar}
+        <span data-role="date-label">${esc(dateLabel)}</span>
+        <input data-role="date-input" class="date-input-native" type="date" value="${esc(selectedDateIso)}" aria-label="Pick stamp date" />
+      </label>
+    </div>
+  `;
 }
 
 function renderDialogsHtml(): string {
@@ -1062,48 +1182,31 @@ function renderMainContent(): string {
             <span>Take photo</span>
           </label>
         </div>
-        <p class="stage-hint">Ready for PDF files, photos, Ctrl+V paste, and WhatsApp Share.</p>
+        <p class="stage-hint">Supports Ctrl+O, Ctrl+V paste, and WhatsApp Share.</p>
       </section>
     `;
   }
 
   const dateLabel = formatStampDate(selectedDateIso);
-  const canSamePlace = lastPosition !== null;
-  const isMultiPdf = currentDoc.kind === 'pdf' && (pdfSession?.numPages ?? 0) > 1;
-
   return `
-    <div class="toolbar-sub">
-      <p class="stage-hint">
-        ${placedStamps.length === 0 ? `Tap the page to place ${esc(dateLabel)}.` : 'Drag to move · Resize below · Arrow keys to nudge'}
-      </p>
-      ${
-        canSamePlace
-          ? `<button id="same-place-btn" type="button" class="btn btn-chip">${icons.pin} <span>Same place</span></button>`
-          : ''
-      }
-      ${
-        isMultiPdf
-          ? `<button id="every-page-btn" type="button" class="btn btn-chip">${icons.layers} <span>Stamp every page</span></button>`
-          : ''
-      }
-    </div>
+    <p id="stage-hint" class="stage-hint">
+      ${placedStamps.length === 0 ? `Tap the page to place ${esc(dateLabel)}.` : 'Drag to move · Arrow keys to nudge · Resize in toolbar'}
+    </p>
     <div id="document-stage" class="document-stage"></div>
   `;
 }
 
 function renderApp(): void {
-  const today = todayLocalIso();
-  const yesterday = yesterdayLocalIso();
-  const dateLabel = formatStampDate(selectedDateIso);
   const selectedStamp = getSelectedStamp();
   const isImage = currentDoc?.kind === 'image';
   const pdfBounds = pdfSizeBounds(savedStamp);
   const sliderMin = isImage ? MIN_IMAGE_PCT : pdfBounds.min;
   const sliderMax = isImage ? MAX_IMAGE_PCT : pdfBounds.max;
   const sliderUnit = isImage ? '%' : ' mm';
-  const realLabel = isImage ? 'Default size' : 'Real size';
-  const activeSize = selectedStamp ? selectedStamp.sizeValue : getDefaultSizeForCurrentDoc();
+  const activeSize = Math.round(selectedStamp ? selectedStamp.sizeValue : getDefaultSizeForCurrentDoc());
   const showShare = currentDoc !== null && canShareFilesInBrowser(currentDoc.mimeType);
+  const canSamePlace = currentDoc !== null && lastPosition !== null;
+  const isMultiPdf = currentDoc?.kind === 'pdf' && (pdfSession?.numPages ?? 0) > 1;
 
   appRoot.innerHTML = `
     <div id="app-shell" class="app-shell">
@@ -1112,19 +1215,85 @@ function renderApp(): void {
         <div class="brand">
           <img src="./icon.svg" alt="" />
           <span>Jiddah Stamp</span>
+          ${currentDoc ? `<span class="brand-meta" title="${esc(currentDoc.name)}">· ${esc(currentDoc.name)}</span>` : ''}
         </div>
-        <div class="topbar-actions">
+
+        ${
+          currentDoc
+            ? `<div class="topbar-center">
+                 ${renderDateGroupHtml()}
+                 <div class="size-inline">
+                   <span data-role="size-readout" class="size-inline-val">${activeSize}${sliderUnit}</span>
+                   <input data-role="size-slider" type="range" min="${sliderMin}" max="${sliderMax}" step="1" value="${activeSize}" aria-label="Stamp size" />
+                   <button data-role="real-size-btn" type="button" class="btn btn-chip" title="Reset to real size">Real</button>
+                 </div>
+                 <button data-role="undo-btn" type="button" class="btn btn-icon" aria-label="Undo" title="Undo (Ctrl+Z)" ${undoStack.length === 0 ? 'disabled' : ''}>${icons.undo}</button>
+                 <button data-role="delete-btn" type="button" class="btn btn-icon btn-danger" aria-label="Delete selected stamp" title="Delete" ${!selectedStamp ? 'disabled' : ''}>${icons.trash}</button>
+               </div>`
+            : ''
+        }
+
+        <div class="topbar-right">
           ${
-            savedStamp
-              ? `<label class="btn btn-primary" for="doc-file-input">
-                   ${icons.fileOpen}
-                   <span>${currentDoc ? 'Open another' : 'Open document'}</span>
-                 </label>`
-              : ''
+            currentDoc
+              ? `
+                ${
+                  showShare
+                    ? `<button data-role="share-btn" type="button" class="btn btn-icon" aria-label="Share" title="Share" ${placedStamps.length === 0 || isExporting ? 'disabled' : ''}>${icons.share}</button>`
+                    : ''
+                }
+                <button data-role="save-btn" type="button" class="btn btn-primary" ${placedStamps.length === 0 || isExporting ? 'disabled' : ''}>
+                  ${icons.save}
+                  <span>${isExporting ? 'Saving…' : 'Save'}</span>
+                </button>
+                `
+              : savedStamp
+                ? `<label class="btn btn-primary" for="doc-file-input">
+                     ${icons.fileOpen}
+                     <span>Open document</span>
+                   </label>`
+                : ''
           }
+          <div class="menu-wrap">
+            <button id="more-menu-btn" type="button" class="btn btn-icon" aria-label="More options" aria-expanded="${menuOpen ? 'true' : 'false'}" aria-haspopup="menu">
+              ${icons.more}
+            </button>
+            <div id="more-menu-panel" class="menu-panel" role="menu" ${menuOpen ? '' : 'hidden'}>
+              ${
+                currentDoc
+                  ? `
+                    <label class="menu-item" role="menuitem" for="doc-file-input">
+                      ${icons.fileOpen}
+                      <span>Open another document</span>
+                    </label>
+                    <label class="menu-item" role="menuitem" for="camera-file-input">
+                      ${icons.camera}
+                      <span>Take photo</span>
+                    </label>
+                    <button id="same-place-btn" type="button" class="menu-item" role="menuitem" ${canSamePlace ? '' : 'disabled'}>
+                      ${icons.pin}
+                      <span>Same place as last time</span>
+                    </button>
+                    ${
+                      isMultiPdf
+                        ? `<button id="every-page-btn" type="button" class="menu-item" role="menuitem">
+                             ${icons.layers}
+                             <span>Stamp every page</span>
+                           </button>`
+                        : ''
+                    }
+                    <hr class="menu-sep" />
+                    `
+                  : ''
+              }
+              <button id="settings-btn" type="button" class="menu-item" role="menuitem">
+                ${icons.settings}
+                <span>Settings</span>
+              </button>
+            </div>
+          </div>
           <input id="doc-file-input" class="visually-hidden" type="file" accept=".pdf,.jpg,.jpeg,.png,.doc,.docx,application/pdf,image/jpeg,image/png" />
           <input id="camera-file-input" class="visually-hidden" type="file" accept="image/*" capture="environment" />
-          <button id="settings-btn" type="button" class="btn btn-icon" aria-label="Settings">${icons.settings}</button>
         </div>
       </header>
 
@@ -1146,47 +1315,21 @@ function renderApp(): void {
           : ''
       }
 
-      <main class="main-area">${renderMainContent()}</main>
+      <main class="stage-viewport">${renderMainContent()}</main>
 
       ${
         currentDoc
-          ? `<footer class="bottom-dock">
-               <div class="dock-row">
-                 <div class="date-group">
-                   <button id="date-today-btn" type="button" class="btn btn-chip${selectedDateIso === today ? ' active' : ''}">Today</button>
-                   <button id="date-yest-btn" type="button" class="btn btn-chip${selectedDateIso === yesterday ? ' active' : ''}">Yesterday</button>
-                   <label class="btn btn-chip date-pick-label" for="stamp-date-input">
-                     ${icons.calendar}
-                     <span>Pick</span>
-                     <input id="stamp-date-input" class="date-input-native" type="date" value="${esc(selectedDateIso)}" aria-label="Pick stamp date" />
-                   </label>
-                   <span class="date-pill" id="date-preview-label">${esc(dateLabel)}</span>
-                 </div>
-                 <div class="action-group">
-                   <button id="undo-btn" type="button" class="btn btn-icon" aria-label="Undo" ${undoStack.length === 0 ? 'disabled' : ''}>${icons.undo}</button>
-                   ${
-                     selectedStamp
-                       ? `<button id="delete-btn" type="button" class="btn btn-icon btn-danger" aria-label="Delete selected stamp">${icons.trash}</button>`
-                       : ''
-                   }
-                 </div>
+          ? `<footer class="mobile-dock">
+               <div class="mobile-dock-row">
+                 ${renderDateGroupHtml()}
+                 <button data-role="undo-btn" type="button" class="btn btn-icon" aria-label="Undo" ${undoStack.length === 0 ? 'disabled' : ''}>${icons.undo}</button>
+                 <button data-role="delete-btn" type="button" class="btn btn-icon btn-danger" aria-label="Delete selected stamp" ${!selectedStamp ? 'disabled' : ''}>${icons.trash}</button>
                </div>
-               <div class="dock-row">
+               <div class="mobile-dock-row">
                  <div class="slider-wrap">
-                   <label for="size-slider">Size: <strong id="size-readout">${Math.round(activeSize)}${sliderUnit}</strong></label>
-                   <input id="size-slider" type="range" min="${sliderMin}" max="${sliderMax}" step="1" value="${Math.round(activeSize)}" />
-                   <button id="real-size-btn" type="button" class="btn btn-chip" title="Reset to ${isImage ? `${DEFAULT_IMAGE_PCT}%` : `${pdfBounds.real} mm`}">${esc(realLabel)}</button>
-                 </div>
-                 <div class="action-group" style="flex: 1 1 200px; justify-content: flex-end;">
-                   ${
-                     showShare
-                       ? `<button id="share-btn" type="button" class="btn" ${placedStamps.length === 0 || isExporting ? 'disabled' : ''}>${icons.share} <span>Share</span></button>`
-                       : ''
-                   }
-                   <button id="save-btn" type="button" class="btn btn-primary btn-save" ${placedStamps.length === 0 || isExporting ? 'disabled' : ''}>
-                     ${icons.save}
-                     <span>${isExporting ? 'Saving…' : 'Save'}</span>
-                   </button>
+                   <span data-role="size-readout" class="size-inline-val">${activeSize}${sliderUnit}</span>
+                   <input data-role="size-slider" type="range" min="${sliderMin}" max="${sliderMax}" step="1" value="${activeSize}" aria-label="Stamp size" />
+                   <button data-role="real-size-btn" type="button" class="btn btn-chip">Real</button>
                  </div>
                </div>
              </footer>`
@@ -1232,7 +1375,17 @@ function wireDomHandlers(): void {
     void handlePassphraseSubmit(val);
   });
 
+  const menuBtn = appRoot.querySelector<HTMLButtonElement>('#more-menu-btn');
+  const menuPanel = appRoot.querySelector<HTMLElement>('#more-menu-panel');
+  menuBtn?.addEventListener('click', (e) => {
+    e.stopPropagation();
+    menuOpen = !menuOpen;
+    menuBtn.setAttribute('aria-expanded', menuOpen ? 'true' : 'false');
+    if (menuPanel) menuPanel.hidden = !menuOpen;
+  });
+
   appRoot.querySelector('#settings-btn')?.addEventListener('click', () => {
+    menuOpen = false;
     activeDialog = 'settings';
     renderApp();
   });
@@ -1252,87 +1405,114 @@ function wireDomHandlers(): void {
   });
 
   appRoot.querySelector('#same-place-btn')?.addEventListener('click', () => {
+    if (menuPanel) menuPanel.hidden = true;
     void placeSamePlaceAsLastTime();
   });
 
   appRoot.querySelector('#every-page-btn')?.addEventListener('click', () => {
+    menuOpen = false;
     activeDialog = 'confirm-every-page';
     renderApp();
   });
 
-  appRoot.querySelector('#date-today-btn')?.addEventListener('click', () => {
-    selectedDateIso = todayLocalIso();
-    renderApp();
+  appRoot.querySelectorAll('[data-role="date-today"]').forEach((el) => {
+    el.addEventListener('click', () => {
+      selectedDateIso = todayLocalIso();
+      syncWorkspaceInPlace();
+    });
   });
 
-  appRoot.querySelector('#date-yest-btn')?.addEventListener('click', () => {
-    selectedDateIso = yesterdayLocalIso();
-    renderApp();
+  appRoot.querySelectorAll('[data-role="date-yest"]').forEach((el) => {
+    el.addEventListener('click', () => {
+      selectedDateIso = yesterdayLocalIso();
+      syncWorkspaceInPlace();
+    });
   });
 
-  appRoot.querySelector<HTMLInputElement>('#stamp-date-input')?.addEventListener('change', (e) => {
-    const val = (e.currentTarget as HTMLInputElement).value;
-    if (!val) return;
-    selectedDateIso = val;
-    renderApp();
+  appRoot.querySelectorAll<HTMLInputElement>('[data-role="date-input"]').forEach((input) => {
+    input.addEventListener('change', (e) => {
+      const val = (e.currentTarget as HTMLInputElement).value;
+      if (!val) return;
+      selectedDateIso = val;
+      syncWorkspaceInPlace();
+    });
   });
 
-  appRoot.querySelector('#undo-btn')?.addEventListener('click', undoLastChange);
-  appRoot.querySelector('#delete-btn')?.addEventListener('click', deleteSelectedStamp);
+  appRoot.querySelectorAll('[data-role="undo-btn"]').forEach((el) => {
+    el.addEventListener('click', undoLastChange);
+  });
 
-  const slider = appRoot.querySelector<HTMLInputElement>('#size-slider');
-  const sizeReadout = appRoot.querySelector<HTMLElement>('#size-readout');
+  appRoot.querySelectorAll('[data-role="delete-btn"]').forEach((el) => {
+    el.addEventListener('click', deleteSelectedStamp);
+  });
+
   const isImage = currentDoc?.kind === 'image';
   const unit = isImage ? '%' : ' mm';
   let sliderUndoCaptured = false;
 
-  slider?.addEventListener('pointerdown', () => {
-    sliderUndoCaptured = false;
-  });
+  appRoot.querySelectorAll<HTMLInputElement>('[data-role="size-slider"]').forEach((slider) => {
+    slider.addEventListener('pointerdown', () => {
+      sliderUndoCaptured = false;
+    });
 
-  slider?.addEventListener('input', () => {
-    const val = Number(slider.value);
-    if (isImage) defaultImagePct = val;
-    else defaultPdfMm = val;
-    if (sizeReadout) sizeReadout.textContent = `${val}${unit}`;
+    slider.addEventListener('input', () => {
+      const val = Number(slider.value);
+      if (isImage) defaultImagePct = val;
+      else defaultPdfMm = val;
 
-    const sel = getSelectedStamp();
-    if (sel && savedStamp) {
-      if (!sliderUndoCaptured) {
-        pushUndoSnapshot();
-        sliderUndoCaptured = true;
+      appRoot.querySelectorAll<HTMLInputElement>('[data-role="size-slider"]').forEach((s) => {
+        if (s !== slider) s.value = String(val);
+      });
+      appRoot.querySelectorAll<HTMLElement>('[data-role="size-readout"]').forEach((r) => {
+        r.textContent = `${val}${unit}`;
+      });
+
+      const sel = getSelectedStamp();
+      if (sel && savedStamp) {
+        if (!sliderUndoCaptured) {
+          pushUndoSnapshot();
+          sliderUndoCaptured = true;
+          appRoot.querySelectorAll<HTMLButtonElement>('[data-role="undo-btn"]').forEach((b) => {
+            b.disabled = false;
+          });
+        }
+        sel.sizeValue = val;
+        hasUnsavedChanges = true;
+        const frame = appRoot.querySelector<HTMLElement>(`.page-frame[data-page-index="${sel.pageIndex}"]`);
+        const overlay = frame?.querySelector<HTMLElement>('.stamp-overlay.selected');
+        const dims = isImage
+          ? imageSession && { w: imageSession.width, h: imageSession.height }
+          : pdfSession?.pages[sel.pageIndex] && {
+              w: pdfSession.pages[sel.pageIndex].widthPt,
+              h: pdfSession.pages[sel.pageIndex].heightPt,
+            };
+        if (overlay && dims) positionStampElement(overlay, sel, dims.w, dims.h);
       }
-      sel.sizeValue = val;
-      hasUnsavedChanges = true;
-      const frame = appRoot.querySelector<HTMLElement>(`.page-frame[data-page-index="${sel.pageIndex}"]`);
-      const overlay = frame?.querySelector<HTMLElement>('.stamp-overlay.selected');
-      const dims = isImage
-        ? imageSession && { w: imageSession.width, h: imageSession.height }
-        : pdfSession?.pages[sel.pageIndex] && {
-            w: pdfSession.pages[sel.pageIndex].widthPt,
-            h: pdfSession.pages[sel.pageIndex].heightPt,
-          };
-      if (overlay && dims) positionStampElement(overlay, sel, dims.w, dims.h);
-    }
+    });
   });
 
-  appRoot.querySelector('#real-size-btn')?.addEventListener('click', () => {
-    const resetVal = isImage ? DEFAULT_IMAGE_PCT : pdfSizeBounds(savedStamp).real;
-    if (isImage) defaultImagePct = resetVal;
-    else defaultPdfMm = resetVal;
-    const sel = getSelectedStamp();
-    if (sel) {
-      pushUndoSnapshot();
-      sel.sizeValue = resetVal;
-      hasUnsavedChanges = true;
-    }
-    renderApp();
+  appRoot.querySelectorAll('[data-role="real-size-btn"]').forEach((el) => {
+    el.addEventListener('click', () => {
+      const resetVal = isImage ? DEFAULT_IMAGE_PCT : pdfSizeBounds(savedStamp).real;
+      if (isImage) defaultImagePct = resetVal;
+      else defaultPdfMm = resetVal;
+      const sel = getSelectedStamp();
+      if (sel) {
+        pushUndoSnapshot();
+        sel.sizeValue = resetVal;
+        hasUnsavedChanges = true;
+      }
+      syncWorkspaceInPlace();
+    });
   });
 
-  appRoot.querySelector('#save-btn')?.addEventListener('click', () => void handleSaveOrShare('save'));
-  appRoot.querySelector('#share-btn')?.addEventListener('click', () => void handleSaveOrShare('share'));
+  appRoot.querySelectorAll('[data-role="save-btn"]').forEach((el) => {
+    el.addEventListener('click', () => void handleSaveOrShare('save'));
+  });
+  appRoot.querySelectorAll('[data-role="share-btn"]').forEach((el) => {
+    el.addEventListener('click', () => void handleSaveOrShare('share'));
+  });
 
-  // Modal dialog lifecycle (using native showModal + returnValue reset + Safari closedby fallback)
   const dialogEl = appRoot.querySelector<HTMLDialogElement>('#active-dialog');
   if (dialogEl && !dialogEl.open) {
     dialogEl.showModal();
@@ -1396,11 +1576,10 @@ function wireDomHandlers(): void {
     void handleRemoveStampConfirmed();
   });
 
-  // Settings toggles
   appRoot.querySelector<HTMLInputElement>('#opt-natural-ink')?.addEventListener('change', (e) => {
     settings.naturalInk = (e.currentTarget as HTMLInputElement).checked;
     saveSettings(settings);
-    renderApp();
+    syncWorkspaceInPlace();
   });
   appRoot.querySelector<HTMLInputElement>('#opt-slight-tilt')?.addEventListener('change', (e) => {
     settings.slightTilt = (e.currentTarget as HTMLInputElement).checked;
@@ -1421,7 +1600,18 @@ function wireDomHandlers(): void {
   });
 }
 
-// Global Drag & Drop, Paste, Keyboard Shortcuts, Unsaved Guard
+// Close three-dot menu on outside click / Escape
+window.addEventListener('click', (e) => {
+  if (!menuOpen) return;
+  const target = e.target as HTMLElement | null;
+  if (target?.closest('.menu-wrap')) return;
+  menuOpen = false;
+  const menuBtn = appRoot.querySelector<HTMLButtonElement>('#more-menu-btn');
+  const menuPanel = appRoot.querySelector<HTMLElement>('#more-menu-panel');
+  menuBtn?.setAttribute('aria-expanded', 'false');
+  if (menuPanel) menuPanel.hidden = true;
+});
+
 window.addEventListener('dragover', (e) => {
   e.preventDefault();
   appRoot.querySelector('#app-shell')?.classList.add('drag-active');
@@ -1457,6 +1647,15 @@ window.addEventListener('paste', (e) => {
 });
 
 window.addEventListener('keydown', (e) => {
+  if (e.key === 'Escape' && menuOpen) {
+    menuOpen = false;
+    const menuBtn = appRoot.querySelector<HTMLButtonElement>('#more-menu-btn');
+    const menuPanel = appRoot.querySelector<HTMLElement>('#more-menu-panel');
+    menuBtn?.setAttribute('aria-expanded', 'false');
+    if (menuPanel) menuPanel.hidden = true;
+    return;
+  }
+
   const target = e.target as HTMLElement | null;
   const inField = target !== null && (target.tagName === 'INPUT' || target.tagName === 'TEXTAREA');
   const mod = e.ctrlKey || e.metaKey;
@@ -1506,8 +1705,8 @@ window.addEventListener('keydown', (e) => {
       lastPosition = { normCenterX: sel.normCenterX, normCenterY: sel.normCenterY };
       saveLastPosition(lastPosition);
     }
+    syncWorkspaceInPlace();
     announce(`Moved stamp dated ${sel.dateLabel}`);
-    renderApp();
   }
 });
 
