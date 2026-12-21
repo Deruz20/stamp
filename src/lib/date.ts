@@ -20,6 +20,11 @@ export function todayLocalIso(now: Date = new Date()): string {
   return `${year}-${month}-${day}`;
 }
 
+export function yesterdayLocalIso(now: Date = new Date()): string {
+  const d = new Date(now.getFullYear(), now.getMonth(), now.getDate() - 1);
+  return todayLocalIso(d);
+}
+
 export function formatStampDate(isoDate: string): string {
   const match = /^(\d{4})-(\d{2})-(\d{2})$/.exec(isoDate.trim());
   if (!match) {
@@ -33,7 +38,6 @@ export function formatStampDate(isoDate: string): string {
     throw new Error(`Invalid calendar date "${isoDate}".`);
   }
 
-  // Verify calendar validity (e.g. reject Feb 30) in local time
   const probe = new Date(year, monthIndex, day);
   if (
     probe.getFullYear() !== year ||

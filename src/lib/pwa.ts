@@ -1,11 +1,21 @@
 import { registerSW } from 'virtual:pwa-register';
 
-export function registerOfflinePwa(onOfflineReady?: () => void): void {
+export interface PwaRegistrationCallbacks {
+  onOfflineReady?: () => void;
+  onNeedRefresh?: (applyUpdate: () => void) => void;
+}
+
+export function registerOfflinePwa(callbacks: PwaRegistrationCallbacks = {}): void {
   if (!('serviceWorker' in navigator)) return;
-  registerSW({
+  const updateSW = registerSW({
     immediate: true,
     onOfflineReady() {
-      onOfflineReady?.();
+      callbacks.onOfflineReady?.();
+    },
+    onNeedRefresh() {
+      callbacks.onNeedRefresh?.(() => {
+        void updateSW(true);
+      });
     },
   });
 }

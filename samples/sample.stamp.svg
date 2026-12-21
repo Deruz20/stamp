@@ -1,4 +1,4 @@
-<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 700 460" width="700" height="460">
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 700 449" width="700" height="449" data-width-mm="53" data-height-mm="34">
   <defs>
     <path id="d-0" data-adv="0.4561" transform="scale(0.00048828 -0.00048828)" d="M868 705Q868 502 836.5 363.5Q805 225 750.5 139.5Q696 54 622.5 17.0Q549 -20 465.0 -20.0Q381 -20 308.0 17.0Q235 54 181.0 139.0Q127 224 96.5 362.5Q66 501 66 705Q66 918 96.5 1057.5Q127 1197 181.0 1280.0Q235 1363 309.0 1396.5Q383 1430 470 1430Q553 1430 625.5 1396.5Q698 1363 752.0 1280.0Q806 1197 837.0 1057.5Q868 918 868 705ZM718 705Q718 873 702.0 984.5Q686 1096 654.0 1162.5Q622 1229 575.5 1256.5Q529 1284 470 1284Q408 1284 360.0 1256.0Q312 1228 280.0 1161.5Q248 1095 231.5 983.5Q215 872 215 705Q215 543 231.5 432.0Q248 321 280.5 253.5Q313 186 360.0 156.5Q407 127 467 127Q525 127 571.5 156.5Q618 186 650.5 253.5Q683 321 700.5 432.0Q718 543 718 705Z"/>
     <path id="d-1" data-adv="0.4561" transform="scale(0.00048828 -0.00048828)" d="M128 0V153H422V1237L162 1010V1180L435 1409H571V153H852V0Z"/>
@@ -37,9 +37,9 @@
     <path id="d-Y" data-adv="0.5469" transform="scale(0.00048828 -0.00048828)" d="M637 584V0H481V584L37 1409H209L561 738L911 1409H1083Z"/>
     <path id="d-Z" data-adv="0.5010" transform="scale(0.00048828 -0.00048828)" d="M974 0H53V143L757 1253H113V1409H935V1270L231 156H974Z"/>
   </defs>
-  <ellipse cx="350" cy="230" rx="340" ry="220" fill="none" stroke="#0a9847" stroke-width="8"/>
-  <ellipse cx="350" cy="230" rx="284" ry="164" fill="none" stroke="#0a9847" stroke-width="3" stroke-dasharray="10 6"/>
-  <text x="350" y="136" text-anchor="middle" font-family="sans-serif" font-size="38" font-weight="700" letter-spacing="4" fill="#0a9847">SAMPLE STAMP</text>
-  <text x="350" y="346" text-anchor="middle" font-family="sans-serif" font-size="28" font-weight="700" letter-spacing="3" fill="#0a9847">DEMO ONLY · NOT VALID</text>
-  <g id="date" data-cx="350" data-y="256" data-size="74" data-space="0.28" data-color="#d8362c"></g>
+  <ellipse cx="350" cy="224.5" rx="340" ry="215" fill="none" stroke="#1e4099" stroke-width="8"/>
+  <ellipse cx="350" cy="224.5" rx="284" ry="159" fill="none" stroke="#1e4099" stroke-width="3" stroke-dasharray="10 6"/>
+  <text x="350" y="130" text-anchor="middle" font-family="sans-serif" font-size="36" font-weight="700" letter-spacing="4" fill="#1e4099">SAMPLE STAMP</text>
+  <text x="350" y="340" text-anchor="middle" font-family="sans-serif" font-size="26" font-weight="700" letter-spacing="3" fill="#1e4099">DEMO ONLY · NOT VALID</text>
+  <g id="date" data-cx="350" data-y="250" data-size="74" data-space="0.28" data-day-gap="0.09" data-color="#d8362c"></g>
 </svg>

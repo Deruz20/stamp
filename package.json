@@ -1,10 +1,11 @@
 {
   "name": "jiddah-stamp",
-  "version": "1.0.0",
+  "version": "1.1.0",
   "private": true,
   "type": "module",
   "scripts": {
     "prepare:pdfjs": "node scripts/copy-pdfjs-assets.mjs",
+    "encrypt-stamp": "node scripts/encrypt-stamp.mjs",
     "dev": "npm run prepare:pdfjs && vite",
     "build": "npm run prepare:pdfjs && tsc --noEmit && vite build",
     "preview": "vite preview",

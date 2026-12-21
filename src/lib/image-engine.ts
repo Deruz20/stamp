@@ -1,3 +1,4 @@
+import { friendlyErrorMessage, MAX_IOS_CANVAS_PIXELS } from './errors';
 import type { PlacedStamp, SavedStampRecord } from '../types';
 import type { StampRenderCache } from './stamp-svg';
 
@@ -27,12 +28,11 @@ export function readJpegExifOrientation(bytes: Uint8Array): number {
   while (offset + 4 < bytes.length) {
     if (bytes[offset] !== 0xff) break;
     const marker = bytes[offset + 1];
-    if (marker === 0xda || marker === 0xd9) break; // SOS / EOI
+    if (marker === 0xda || marker === 0xd9) break;
     const segLen = (bytes[offset + 2] << 8) | bytes[offset + 3];
     if (segLen < 2 || offset + 2 + segLen > bytes.length) break;
 
     if (marker === 0xe1 && segLen >= 14) {
-      // Check "Exif\0\0"
       if (
         bytes[offset + 4] === 0x45 &&
         bytes[offset + 5] === 0x78 &&
@@ -134,7 +134,11 @@ export async function openImageSession(
     }
 
     if (width <= 0 || height <= 0) {
-      throw new Error('Image has invalid dimensions.');
+      throw new Error(friendlyErrorMessage('corrupt-file'));
+    }
+
+    if (width * height > MAX_IOS_CANVAS_PIXELS) {
+      throw new Error(friendlyErrorMessage('too-large'));
     }
 
     return {
@@ -150,7 +154,10 @@ export async function openImageSession(
     };
   } catch (err) {
     URL.revokeObjectURL(objectUrl);
-    throw err;
+    if (err instanceof Error && err.message.includes('too large')) {
+      throw err;
+    }
+    throw new Error(friendlyErrorMessage('corrupt-file'));
   }
 }
 
@@ -158,7 +165,7 @@ function loadHtmlImage(src: string): Promise<HTMLImageElement> {
   return new Promise((resolve, reject) => {
     const img = new Image();
     img.onload = () => resolve(img);
-    img.onerror = () => reject(new Error('Could not decode this image file.'));
+    img.onerror = () => reject(new Error(friendlyErrorMessage('corrupt-file')));
     img.src = src;
   });
 }
@@ -168,13 +175,18 @@ export async function exportStampedImage(
   stamps: PlacedStamp[],
   savedStamp: SavedStampRecord,
   renderCache: StampRenderCache,
+  naturalInk = true,
 ): Promise<Blob> {
+  if (session.width * session.height > MAX_IOS_CANVAS_PIXELS) {
+    throw new Error(friendlyErrorMessage('too-large'));
+  }
+
   const canvas = document.createElement('canvas');
   canvas.width = session.width;
   canvas.height = session.height;
   const ctx = canvas.getContext('2d');
   if (!ctx) {
-    throw new Error('Could not create canvas context for image export.');
+    throw new Error(friendlyErrorMessage('too-large'));
   }
 
   if (session.mimeType === 'image/jpeg') {
@@ -191,19 +203,23 @@ export async function exportStampedImage(
     ctx.drawImage(img, 0, 0, session.width, session.height);
   }
 
-  const stampAspectRatio = savedStamp.viewBoxHeight / savedStamp.viewBoxWidth;
+  const stampAspectRatio = savedStamp.heightMm > 0 && savedStamp.widthMm > 0
+    ? savedStamp.heightMm / savedStamp.widthMm
+    : savedStamp.viewBoxHeight / savedStamp.viewBoxWidth;
   const loadedStampImages = new Map<string, HTMLImageElement>();
 
   for (const stamp of stamps) {
-    let stampImg = loadedStampImages.get(stamp.dateLabel);
+    const key = `${stamp.dateLabel}|${naturalInk ? stamp.seed : 'clean'}`;
+    let stampImg = loadedStampImages.get(key);
     if (!stampImg) {
       const rendered = await renderCache.getOrRender(
         `${savedStamp.updatedAt}`,
         savedStamp.svgText,
         stamp.dateLabel,
+        { naturalInk, seed: stamp.seed },
       );
       stampImg = await loadHtmlImage(rendered.objectUrl);
-      loadedStampImages.set(stamp.dateLabel, stampImg);
+      loadedStampImages.set(key, stampImg);
     }
 
     const rect = computeImageDrawRect(
@@ -215,17 +231,31 @@ export async function exportStampedImage(
       session.height,
     );
 
-    ctx.drawImage(stampImg, rect.x, rect.y, rect.width, rect.height);
+    ctx.save();
+    ctx.globalCompositeOperation = 'multiply';
+    const cx = rect.x + rect.width / 2;
+    const cy = rect.y + rect.height / 2;
+    ctx.translate(cx, cy);
+    if (stamp.tiltDeg !== 0) {
+      ctx.rotate((stamp.tiltDeg * Math.PI) / 180);
+    }
+    ctx.drawImage(stampImg, -rect.width / 2, -rect.height / 2, rect.width, rect.height);
+    ctx.restore();
   }
 
-  return new Promise<Blob>((resolve, reject) => {
-    canvas.toBlob(
-      (blob) => {
-        if (blob) resolve(blob);
-        else reject(new Error('Failed to encode stamped image.'));
-      },
-      session.mimeType,
-      session.mimeType === 'image/jpeg' ? 0.94 : undefined,
-    );
-  });
+  try {
+    return await new Promise<Blob>((resolve, reject) => {
+      canvas.toBlob(
+        (blob) => {
+          if (blob) resolve(blob);
+          else reject(new Error(friendlyErrorMessage('save-failed')));
+        },
+        session.mimeType,
+        session.mimeType === 'image/jpeg' ? 0.94 : undefined,
+      );
+    });
+  } finally {
+    canvas.width = 0;
+    canvas.height = 0;
+  }
 }

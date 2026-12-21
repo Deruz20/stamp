@@ -1,8 +1,8 @@
 export const PT_PER_INCH = 72;
 export const MM_PER_INCH = 25.4;
-export const DEFAULT_STAMP_MM = 45;
-export const MIN_STAMP_MM = 25;
-export const MAX_STAMP_MM = 70;
+export const DEFAULT_STAMP_MM = 53;
+export const MIN_STAMP_MM = 40;
+export const MAX_STAMP_MM = 65;
 
 export interface PdfViewportLike {
   width: number;
@@ -18,6 +18,7 @@ export interface PdfStampInput {
   widthMm: number;
   stampAspectRatio: number; // height / width
   pageRotateDeg: number;
+  tiltDeg?: number; // CW degrees in screen preview space (default 0)
 }
 
 export interface PdfDrawPlacement {
@@ -34,13 +35,21 @@ export function mmToPt(mm: number): number {
 }
 
 export function normalizePdfRotation(deg: number): number {
-  const mod = ((Math.round(deg) % 360) + 360) % 360;
-  return mod;
+  return ((deg % 360) + 360) % 360;
+}
+
+export function detectDigitalSignatureInBytes(bytes: Uint8Array): boolean {
+  const decoder = new TextDecoder('latin1');
+  const text = decoder.decode(bytes);
+  const hasSigType = /\/Type\s*\/Sig\b/.test(text);
+  const hasSigField = /\/FT\s*\/Sig\b/.test(text);
+  const hasByteRange = /\/ByteRange\s*\[/.test(text);
+  return (hasSigType || hasSigField) && hasByteRange;
 }
 
 /**
- * Given a normalized center position on screen and stamp width in mm,
- * computes the on-screen bottom-left point, maps it through pdf.js
+ * Given a normalized center position on screen, stamp width in mm, and optional CSS CW tiltDeg,
+ * computes the on-screen bottom-left point of the rotated stamp, maps it through pdf.js
  * `viewport.convertToPdfPoint`, and returns `{ x, y, width, height, rotateDeg }`
  * for `@cantoo/pdf-lib`'s `page.drawImage(..., { rotate: degrees(rotateDeg) })`.
  */
@@ -50,6 +59,7 @@ export function computePdfDrawPlacement(
 ): PdfDrawPlacement {
   const widthPt = mmToPt(input.widthMm);
   const heightPt = widthPt * input.stampAspectRatio;
+  const tiltDeg = input.tiltDeg ?? 0;
 
   const stampWidthPx = widthPt * viewport.scale;
   const stampHeightPx = heightPt * viewport.scale;
@@ -57,8 +67,15 @@ export function computePdfDrawPlacement(
   const centerPxX = input.normCenterX * viewport.width;
   const centerPxY = input.normCenterY * viewport.height;
 
-  const screenBottomLeftX = centerPxX - stampWidthPx / 2;
-  const screenBottomLeftY = centerPxY + stampHeightPx / 2;
+  // Unrotated screen bottom-left vector from center is (-w/2, +h/2) (screen Y points down).
+  // Rotating clockwise around center by tiltDeg moves that corner to:
+  const rad = (tiltDeg * Math.PI) / 180;
+  const cos = Math.cos(rad);
+  const sin = Math.sin(rad);
+  const ux = -stampWidthPx / 2;
+  const uy = stampHeightPx / 2;
+  const screenBottomLeftX = centerPxX + (ux * cos - uy * sin);
+  const screenBottomLeftY = centerPxY + (ux * sin + uy * cos);
 
   const [pdfX, pdfY] = viewport.convertToPdfPoint(screenBottomLeftX, screenBottomLeftY);
 
@@ -67,7 +84,7 @@ export function computePdfDrawPlacement(
     y: pdfY,
     width: widthPt,
     height: heightPt,
-    rotateDeg: normalizePdfRotation(input.pageRotateDeg),
+    rotateDeg: normalizePdfRotation(input.pageRotateDeg) - tiltDeg,
     screenBottomLeft: {
       x: screenBottomLeftX,
       y: screenBottomLeftY,
@@ -94,7 +111,7 @@ export function computePdfOverlayBox(
 } {
   const widthPt = mmToPt(widthMm);
   const heightPt = widthPt * stampAspectRatio;
-  const widthFrac = pageWidthPt > 0 ? widthPt / pageWidthPt : 0.22;
+  const widthFrac = pageWidthPt > 0 ? widthPt / pageWidthPt : 0.25;
   const heightFrac = pageHeightPt > 0 ? heightPt / pageHeightPt : widthFrac * stampAspectRatio;
 
   return {

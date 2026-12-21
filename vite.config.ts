@@ -1,12 +1,19 @@
 import { defineConfig } from 'vite';
 import { VitePWA } from 'vite-plugin-pwa';
+import pkg from './package.json' with { type: 'json' };
 
 export default defineConfig({
   base: './',
+  define: {
+    __APP_VERSION__: JSON.stringify(pkg.version),
+  },
   plugins: [
     VitePWA({
-      registerType: 'autoUpdate',
-      includeAssets: ['icon.svg', 'icons/*.png'],
+      strategies: 'injectManifest',
+      srcDir: 'src',
+      filename: 'sw.ts',
+      registerType: 'prompt',
+      includeAssets: ['icon.svg', 'icons/*.png', 'stamp.enc'],
       manifest: {
         name: 'Jiddah Stamp',
         short_name: 'Jiddah Stamp',
@@ -30,14 +37,33 @@ export default defineConfig({
             purpose: 'any maskable',
           },
         ],
+        share_target: {
+          action: './',
+          method: 'POST',
+          enctype: 'multipart/form-data',
+          params: {
+            files: [
+              {
+                name: 'document',
+                accept: ['application/pdf', '.pdf', 'image/jpeg', 'image/png', '.jpg', '.jpeg', '.png'],
+              },
+            ],
+          },
+        },
+        file_handlers: [
+          {
+            action: './',
+            accept: {
+              'application/pdf': ['.pdf'],
+              'image/jpeg': ['.jpg', '.jpeg'],
+              'image/png': ['.png'],
+            },
+          },
+        ],
       },
-      workbox: {
-        globPatterns: ['**/*.{js,css,html,ico,png,svg,mjs,bcmap,pfb,ttf,woff2}'],
+      injectManifest: {
+        globPatterns: ['**/*.{js,css,html,ico,png,svg,mjs,bcmap,pfb,ttf,woff2,enc}'],
         maximumFileSizeToCacheInBytes: 10 * 1024 * 1024,
-        cleanupOutdatedCaches: true,
-        clientsClaim: true,
-        skipWaiting: true,
-        navigateFallback: 'index.html',
       },
     }),
   ],

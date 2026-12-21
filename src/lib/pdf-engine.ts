@@ -1,11 +1,15 @@
 import * as pdfjsLib from 'pdfjs-dist/legacy/build/pdf.mjs';
 import type { PDFDocumentProxy, PDFPageProxy } from 'pdfjs-dist/types/src/display/api';
-import { PDFContentStream, PDFDocument, degrees, pushGraphicsState, popGraphicsState } from '@cantoo/pdf-lib';
-import { computePdfDrawPlacement } from './pdf-coords';
+import { friendlyErrorMessage } from './errors';
+import { computePdfDrawPlacement, detectDigitalSignatureInBytes } from './pdf-coords';
 import type { PlacedStamp, SavedStampRecord } from '../types';
 import type { StampRenderCache } from './stamp-svg';
 
 export type PdfViewport = ReturnType<PDFPageProxy['getViewport']>;
+
+// Stay comfortably under iOS Safari's 16.7M pixel canvas limit on multi-page PDFs
+const MAX_PDF_RENDER_PIXELS = 4_000_000;
+const MAX_PDF_CANVAS_DIM = 4096;
 
 let workerConfigured = false;
 
@@ -36,22 +40,11 @@ export interface LoadedPdfSession {
   destroy: () => Promise<void>;
 }
 
-export function detectDigitalSignatureInBytes(bytes: Uint8Array): boolean {
-  // Scan ASCII tokens commonly present in PDF signature dictionaries (/FT /Sig, /Type /Sig, /ByteRange)
-  const decoder = new TextDecoder('latin1');
-  const text = decoder.decode(bytes);
-  const hasSigType = /\/Type\s*\/Sig\b/.test(text);
-  const hasSigField = /\/FT\s*\/Sig\b/.test(text);
-  const hasByteRange = /\/ByteRange\s*\[/.test(text);
-  return (hasSigType || hasSigField) && hasByteRange;
-}
-
 export async function openPdfSession(rawBytes: Uint8Array): Promise<LoadedPdfSession> {
   ensurePdfJsWorker();
   const baseUrl = import.meta.env.BASE_URL || './';
   const normalizedBase = baseUrl.endsWith('/') ? baseUrl : `${baseUrl}/`;
 
-  // Pass a copy to pdfjs because pdfjs may transfer/detach the buffer to the worker
   const pdfJsBytes = rawBytes.slice();
   const loadingTask = pdfjsLib.getDocument({
     data: pdfJsBytes,
@@ -70,9 +63,9 @@ export async function openPdfSession(rawBytes: Uint8Array): Promise<LoadedPdfSes
     const name = anyErr?.name ?? '';
     const msg = (anyErr?.message ?? '').toLowerCase();
     if (name === 'PasswordException' || msg.includes('password') || msg.includes('encrypted')) {
-      throw new Error('This PDF is encrypted or password-protected. Remove the password first, then open it here.');
+      throw new Error(friendlyErrorMessage('password-pdf'));
     }
-    throw new Error(anyErr?.message || 'Could not open this PDF file.');
+    throw new Error(friendlyErrorMessage('corrupt-file'));
   }
 
   let hasSigField = false;
@@ -92,7 +85,7 @@ export async function openPdfSession(rawBytes: Uint8Array): Promise<LoadedPdfSes
       }
     }
   } catch {
-    // Non-fatal; fallback byte scanner still inspects /ByteRange + /Sig
+    // Fallback byte scanner covers signatures if field metadata is unavailable
   }
 
   const isDigitallySigned = hasSigField || detectDigitalSignatureInBytes(rawBytes);
@@ -130,9 +123,18 @@ export async function renderPdfPageToCanvas(
   cssWidth: number,
   devicePixelRatio: number = Math.min(window.devicePixelRatio || 1, 2),
 ): Promise<void> {
-  const scale = (cssWidth / pageMeta.widthPt) * devicePixelRatio;
-  const viewport = pageMeta.proxy.getViewport({ scale });
+  let scale = (cssWidth / pageMeta.widthPt) * devicePixelRatio;
+  const estW = pageMeta.widthPt * scale;
+  const estH = pageMeta.heightPt * scale;
+  const estPixels = estW * estH;
+  if (estPixels > MAX_PDF_RENDER_PIXELS) {
+    scale *= Math.sqrt(MAX_PDF_RENDER_PIXELS / estPixels);
+  }
+  if (pageMeta.widthPt * scale > MAX_PDF_CANVAS_DIM || pageMeta.heightPt * scale > MAX_PDF_CANVAS_DIM) {
+    scale = Math.min(MAX_PDF_CANVAS_DIM / pageMeta.widthPt, MAX_PDF_CANVAS_DIM / pageMeta.heightPt);
+  }
 
+  const viewport = pageMeta.proxy.getViewport({ scale });
   canvas.width = Math.max(1, Math.floor(viewport.width));
   canvas.height = Math.max(1, Math.floor(viewport.height));
 
@@ -151,23 +153,35 @@ export async function exportStampedPdf(
   stamps: PlacedStamp[],
   savedStamp: SavedStampRecord,
   renderCache: StampRenderCache,
+  naturalInk = true,
 ): Promise<Uint8Array> {
-  let pdfDoc: PDFDocument;
+  // Dynamically load pdf-lib only when saving a PDF
+  const pdfLib = await import('@cantoo/pdf-lib');
+  const {
+    BlendMode,
+    PDFContentStream,
+    PDFDocument,
+    degrees,
+    popGraphicsState,
+    pushGraphicsState,
+  } = pdfLib;
+
+  let pdfDoc: Awaited<ReturnType<typeof PDFDocument.load>>;
   try {
     pdfDoc = await PDFDocument.load(session.bytes, { ignoreEncryption: false });
   } catch (err: unknown) {
     const msg = err instanceof Error ? err.message.toLowerCase() : '';
     if (msg.includes('encrypt') || msg.includes('password')) {
-      throw new Error('This PDF is encrypted or password-protected and cannot be saved.');
+      throw new Error(friendlyErrorMessage('password-pdf'));
     }
-    throw err;
+    throw new Error(friendlyErrorMessage('corrupt-file'));
   }
 
   const pdfPages = pdfDoc.getPages();
-  const stampAspectRatio = savedStamp.viewBoxHeight / savedStamp.viewBoxWidth;
-  const embeddedByDate = new Map<string, Awaited<ReturnType<PDFDocument['embedPng']>>>();
-
-  // Wrap pre-existing content streams on stamped pages so unbalanced CTM states cannot shift our stamps
+  const stampAspectRatio = savedStamp.heightMm > 0 && savedStamp.widthMm > 0
+    ? savedStamp.heightMm / savedStamp.widthMm
+    : savedStamp.viewBoxHeight / savedStamp.viewBoxWidth;
+  const embeddedByVariant = new Map<string, Awaited<ReturnType<typeof pdfDoc.embedPng>>>();
   const wrappedPages = new Set<number>();
 
   for (const stamp of stamps) {
@@ -187,15 +201,17 @@ export async function exportStampedPdf(
       }
     }
 
-    let embeddedPng = embeddedByDate.get(stamp.dateLabel);
+    const variantKey = `${stamp.dateLabel}|${naturalInk ? stamp.seed : 'clean'}`;
+    let embeddedPng = embeddedByVariant.get(variantKey);
     if (!embeddedPng) {
       const rendered = await renderCache.getOrRender(
         `${savedStamp.updatedAt}`,
         savedStamp.svgText,
         stamp.dateLabel,
+        { naturalInk, seed: stamp.seed },
       );
       embeddedPng = await pdfDoc.embedPng(rendered.bytes);
-      embeddedByDate.set(stamp.dateLabel, embeddedPng);
+      embeddedByVariant.set(variantKey, embeddedPng);
     }
 
     const placement = computePdfDrawPlacement(
@@ -205,6 +221,7 @@ export async function exportStampedPdf(
         widthMm: stamp.sizeValue,
         stampAspectRatio,
         pageRotateDeg: pageMeta.rotateDeg,
+        tiltDeg: stamp.tiltDeg,
       },
       pageMeta.viewportAt1,
     );
@@ -215,6 +232,7 @@ export async function exportStampedPdf(
       width: placement.width,
       height: placement.height,
       rotate: degrees(placement.rotateDeg),
+      blendMode: BlendMode.Multiply,
     });
   }
 

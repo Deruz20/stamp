@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import { formatStampDate, todayLocalIso } from '../src/lib/date';
+import { formatStampDate, todayLocalIso, yesterdayLocalIso } from '../src/lib/date';
 
 describe('date helpers', () => {
   it('formats local date as DD MMM YYYY in uppercase', () => {
@@ -8,12 +8,14 @@ describe('date helpers', () => {
     expect(formatStampDate('2026-12-31')).toBe('31 DEC 2026');
   });
 
-  it('uses local calendar year, month, and day in todayLocalIso', () => {
-    const sample = new Date(2026, 10, 27, 23, 59, 59); // 27 Nov 2026 local
+  it('uses local calendar year, month, and day in todayLocalIso and yesterdayLocalIso', () => {
+    const sample = new Date(2026, 10, 27, 23, 59, 59);
     expect(todayLocalIso(sample)).toBe('2026-11-27');
+    expect(yesterdayLocalIso(sample)).toBe('2026-11-26');
 
     const jan1 = new Date(2027, 0, 1, 0, 1, 0);
     expect(todayLocalIso(jan1)).toBe('2027-01-01');
+    expect(yesterdayLocalIso(jan1)).toBe('2026-12-31');
   });
 
   it('rejects malformed or nonexistent calendar dates', () => {
