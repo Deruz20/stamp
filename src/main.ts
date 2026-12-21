@@ -8,6 +8,15 @@ import {
   splitFileName,
   triggerBlobDownload,
 } from './lib/export-file';
+import {
+  computeImageOverlayBox,
+  DEFAULT_IMAGE_PCT,
+  exportStampedImage,
+  MAX_IMAGE_PCT,
+  MIN_IMAGE_PCT,
+  openImageSession,
+  type LoadedImageSession,
+} from './lib/image-engine';
 import { computePdfOverlayBox, DEFAULT_STAMP_MM, MAX_STAMP_MM, MIN_STAMP_MM } from './lib/pdf-coords';
 import {
   exportStampedPdf,
@@ -26,9 +35,11 @@ let savedStamp: SavedStampRecord | null = null;
 let stampPreviewUrl = '';
 let selectedDateIso = todayLocalIso();
 let defaultPdfMm = DEFAULT_STAMP_MM;
+let defaultImagePct = DEFAULT_IMAGE_PCT;
 
 let currentDoc: OpenedDocument | null = null;
 let pdfSession: LoadedPdfSession | null = null;
+let imageSession: LoadedImageSession | null = null;
 let placedStamps: PlacedStamp[] = [];
 let selectedStampId: string | null = null;
 let undoStack: PlacedStamp[][] = [];
@@ -76,6 +87,10 @@ async function closeCurrentDocument(): Promise<void> {
   if (pdfSession) {
     await pdfSession.destroy();
     pdfSession = null;
+  }
+  if (imageSession) {
+    imageSession.destroy();
+    imageSession = null;
   }
   currentDoc = null;
   placedStamps = [];
@@ -147,8 +162,12 @@ async function handleDocumentFile(file: File): Promise<void> {
   }
 
   const { baseName, extension } = splitFileName(file.name);
-  const isPdf = extension === 'pdf' || file.type === 'application/pdf';
-  if (!isPdf) {
+  const lowerMime = file.type.toLowerCase();
+  const isPdf = extension === 'pdf' || lowerMime === 'application/pdf';
+  const isPng = extension === 'png' || lowerMime === 'image/png';
+  const isJpeg = extension === 'jpg' || extension === 'jpeg' || lowerMime === 'image/jpeg';
+
+  if (!isPdf && !isPng && !isJpeg) {
     bannerMessage = {
       kind: 'error',
       text: 'Unsupported file type. Open a PDF, JPG, or PNG.',
@@ -159,28 +178,44 @@ async function handleDocumentFile(file: File): Promise<void> {
 
   try {
     await closeCurrentDocument();
-    const rawBytes = new Uint8Array(await file.arrayBuffer());
-    const session = await openPdfSession(rawBytes);
-    pdfSession = session;
-    currentDoc = {
-      kind: 'pdf',
-      name: file.name,
-      baseName,
-      extension: 'pdf',
-      mimeType: 'application/pdf',
-    };
-    bannerMessage = session.isDigitallySigned
-      ? {
-          kind: 'warn',
-          text: 'This PDF has a digital signature. Stamping and saving will invalidate the signature.',
-        }
-      : null;
+
+    if (isPdf) {
+      const rawBytes = new Uint8Array(await file.arrayBuffer());
+      const session = await openPdfSession(rawBytes);
+      pdfSession = session;
+      currentDoc = {
+        kind: 'pdf',
+        name: file.name,
+        baseName,
+        extension: 'pdf',
+        mimeType: 'application/pdf',
+      };
+      bannerMessage = session.isDigitallySigned
+        ? {
+            kind: 'warn',
+            text: 'This PDF has a digital signature. Stamping and saving will invalidate the signature.',
+          }
+        : null;
+    } else {
+      const mimeType: 'image/jpeg' | 'image/png' = isPng ? 'image/png' : 'image/jpeg';
+      const imgSess = await openImageSession(file, mimeType);
+      imageSession = imgSess;
+      currentDoc = {
+        kind: 'image',
+        name: file.name,
+        baseName,
+        extension: extension || (isPng ? 'png' : 'jpg'),
+        mimeType,
+      };
+      bannerMessage = null;
+    }
+
     renderApp();
   } catch (err) {
     await closeCurrentDocument();
     bannerMessage = {
       kind: 'error',
-      text: err instanceof Error ? err.message : 'Could not open PDF document.',
+      text: err instanceof Error ? err.message : 'Could not open this document.',
     };
     renderApp();
   }
@@ -188,6 +223,39 @@ async function handleDocumentFile(file: File): Promise<void> {
 
 function getSelectedStamp(): PlacedStamp | undefined {
   return placedStamps.find((s) => s.id === selectedStampId);
+}
+
+function getDefaultSizeForCurrentDoc(): number {
+  return currentDoc?.kind === 'image' ? defaultImagePct : defaultPdfMm;
+}
+
+function computeOverlayBoxForCurrentDoc(
+  stamp: PlacedStamp,
+  pageWidth: number,
+  pageHeight: number,
+): { leftFrac: number; topFrac: number; widthFrac: number; heightFrac: number } {
+  if (!savedStamp) {
+    return { leftFrac: 0, topFrac: 0, widthFrac: 0.2, heightFrac: 0.13 };
+  }
+  const aspectRatio = savedStamp.viewBoxHeight / savedStamp.viewBoxWidth;
+  if (currentDoc?.kind === 'image') {
+    return computeImageOverlayBox(
+      stamp.normCenterX,
+      stamp.normCenterY,
+      stamp.sizeValue,
+      aspectRatio,
+      pageWidth,
+      pageHeight,
+    );
+  }
+  return computePdfOverlayBox(
+    stamp.normCenterX,
+    stamp.normCenterY,
+    stamp.sizeValue,
+    aspectRatio,
+    pageWidth,
+    pageHeight,
+  );
 }
 
 async function placeStampOnPage(pageIndex: number, normCenterX: number, normCenterY: number): Promise<void> {
@@ -206,13 +274,13 @@ async function placeStampOnPage(pageIndex: number, normCenterX: number, normCent
     pageIndex,
     normCenterX: clamp(normCenterX, 0.02, 0.98),
     normCenterY: clamp(normCenterY, 0.02, 0.98),
-    sizeValue: defaultPdfMm,
+    sizeValue: getDefaultSizeForCurrentDoc(),
     dateIso: selectedDateIso,
     dateLabel,
   };
   placedStamps.push(newStamp);
   selectedStampId = id;
-  announce(`Placed stamp dated ${dateLabel} on page ${pageIndex + 1}`);
+  announce(`Placed stamp dated ${dateLabel}`);
   renderApp();
 }
 
@@ -239,17 +307,27 @@ function undoLastChange(): void {
 }
 
 async function exportCurrentDocument(shareAfter: boolean): Promise<void> {
-  if (!currentDoc || !savedStamp || !pdfSession || placedStamps.length === 0 || isExporting) return;
+  if (!currentDoc || !savedStamp || placedStamps.length === 0 || isExporting) return;
   isExporting = true;
   renderApp();
 
   try {
-    const outBytes = await exportStampedPdf(pdfSession, placedStamps, savedStamp, renderCache);
-    const outBlob = new Blob([outBytes.buffer as ArrayBuffer], { type: 'application/pdf' });
-    const outName = buildStampedFileName(currentDoc.name, 'pdf');
+    let outBlob: Blob;
+    let outName: string;
+
+    if (currentDoc.kind === 'pdf' && pdfSession) {
+      const outBytes = await exportStampedPdf(pdfSession, placedStamps, savedStamp, renderCache);
+      outBlob = new Blob([outBytes.buffer as ArrayBuffer], { type: 'application/pdf' });
+      outName = buildStampedFileName(currentDoc.name, 'pdf');
+    } else if (currentDoc.kind === 'image' && imageSession) {
+      outBlob = await exportStampedImage(imageSession, placedStamps, savedStamp, renderCache);
+      outName = buildStampedFileName(currentDoc.name, currentDoc.extension);
+    } else {
+      return;
+    }
 
     if (shareAfter) {
-      await shareExportedFile(outBlob, outName, 'application/pdf');
+      await shareExportedFile(outBlob, outName, currentDoc.mimeType);
     } else {
       triggerBlobDownload(outBlob, outName);
       bannerMessage = {
@@ -260,7 +338,7 @@ async function exportCurrentDocument(shareAfter: boolean): Promise<void> {
   } catch (err) {
     bannerMessage = {
       kind: 'error',
-      text: err instanceof Error ? err.message : 'Failed to save stamped PDF.',
+      text: err instanceof Error ? err.message : 'Failed to save stamped document.',
     };
   } finally {
     isExporting = false;
@@ -268,15 +346,147 @@ async function exportCurrentDocument(shareAfter: boolean): Promise<void> {
   }
 }
 
+function attachStampOverlays(
+  frame: HTMLElement,
+  pageIndex: number,
+  pageWidth: number,
+  pageHeight: number,
+  pageLabel: string,
+): void {
+  if (!savedStamp) return;
+
+  const pageStamps = placedStamps.filter((s) => s.pageIndex === pageIndex);
+  for (const stamp of pageStamps) {
+    const box = computeOverlayBoxForCurrentDoc(stamp, pageWidth, pageHeight);
+
+    const overlay = document.createElement('div');
+    overlay.className = `stamp-overlay${stamp.id === selectedStampId ? ' selected' : ''}`;
+    overlay.tabIndex = 0;
+    overlay.setAttribute('role', 'button');
+    overlay.setAttribute(
+      'aria-label',
+      `Stamp ${stamp.dateLabel} on ${pageLabel}. Drag or use arrow keys to move.`,
+    );
+    overlay.style.left = `${box.leftFrac * 100}%`;
+    overlay.style.top = `${box.topFrac * 100}%`;
+    overlay.style.width = `${box.widthFrac * 100}%`;
+    overlay.style.height = `${box.heightFrac * 100}%`;
+
+    const img = document.createElement('img');
+    const cached = renderCache.getCached(`${savedStamp.updatedAt}`, stamp.dateLabel);
+    if (cached) {
+      img.src = cached.objectUrl;
+    } else {
+      void renderCache
+        .getOrRender(`${savedStamp.updatedAt}`, savedStamp.svgText, stamp.dateLabel)
+        .then((res) => {
+          img.src = res.objectUrl;
+        });
+    }
+    img.alt = '';
+    overlay.appendChild(img);
+
+    const tag = document.createElement('span');
+    tag.className = 'stamp-date-tag';
+    tag.textContent = stamp.dateLabel;
+    overlay.appendChild(tag);
+
+    let dragging = false;
+    let moved = false;
+    let startX = 0;
+    let startY = 0;
+    let startCenterX = stamp.normCenterX;
+    let startCenterY = stamp.normCenterY;
+    let preDragSnapshot: PlacedStamp[] | null = null;
+
+    overlay.addEventListener('pointerdown', (e) => {
+      if (e.pointerType === 'mouse' && e.button !== 0) return;
+      e.stopPropagation();
+      selectedStampId = stamp.id;
+      preDragSnapshot = placedStamps.map((s) => ({ ...s }));
+      startX = e.clientX;
+      startY = e.clientY;
+      startCenterX = stamp.normCenterX;
+      startCenterY = stamp.normCenterY;
+      dragging = true;
+      moved = false;
+      overlay.setPointerCapture(e.pointerId);
+    });
+
+    overlay.addEventListener('pointermove', (e) => {
+      if (!dragging || !overlay.hasPointerCapture(e.pointerId)) return;
+      const rect = frame.getBoundingClientRect();
+      if (rect.width <= 0 || rect.height <= 0) return;
+      const dx = e.clientX - startX;
+      const dy = e.clientY - startY;
+      if (!moved && Math.hypot(dx, dy) < 3) return;
+      moved = true;
+      overlay.classList.add('dragging');
+      stamp.normCenterX = clamp(startCenterX + dx / rect.width, 0.02, 0.98);
+      stamp.normCenterY = clamp(startCenterY + dy / rect.height, 0.02, 0.98);
+
+      const updatedBox = computeOverlayBoxForCurrentDoc(stamp, pageWidth, pageHeight);
+      overlay.style.left = `${updatedBox.leftFrac * 100}%`;
+      overlay.style.top = `${updatedBox.topFrac * 100}%`;
+    });
+
+    const endDrag = () => {
+      if (!dragging) return;
+      dragging = false;
+      overlay.classList.remove('dragging');
+      if (moved && preDragSnapshot) {
+        undoStack.push(preDragSnapshot);
+        if (undoStack.length > 50) undoStack.shift();
+        announce(`Moved stamp dated ${stamp.dateLabel}`);
+      } else {
+        renderApp();
+      }
+      preDragSnapshot = null;
+    };
+
+    overlay.addEventListener('pointerup', endDrag);
+    overlay.addEventListener('pointercancel', endDrag);
+    overlay.addEventListener('lostpointercapture', endDrag);
+
+    overlay.addEventListener('click', (e) => {
+      e.stopPropagation();
+    });
+
+    overlay.addEventListener('keydown', (e) => {
+      const step = e.shiftKey ? 0.002 : 0.01;
+      let dx = 0;
+      let dy = 0;
+      if (e.key === 'ArrowLeft') dx = -step;
+      else if (e.key === 'ArrowRight') dx = step;
+      else if (e.key === 'ArrowUp') dy = -step;
+      else if (e.key === 'ArrowDown') dy = step;
+      else if (e.key === 'Delete' || e.key === 'Backspace') {
+        e.preventDefault();
+        selectedStampId = stamp.id;
+        deleteSelectedStamp();
+        return;
+      } else {
+        return;
+      }
+      e.preventDefault();
+      pushUndoSnapshot();
+      stamp.normCenterX = clamp(stamp.normCenterX + dx, 0.02, 0.98);
+      stamp.normCenterY = clamp(stamp.normCenterY + dy, 0.02, 0.98);
+      announce(`Moved stamp dated ${stamp.dateLabel}`);
+      renderApp();
+    });
+
+    frame.appendChild(overlay);
+  }
+}
+
 function renderPdfStage(stageEl: HTMLElement): void {
   if (!pdfSession || !savedStamp) return;
   clearObserver();
 
-  const aspectRatio = savedStamp.viewBoxHeight / savedStamp.viewBoxWidth;
   const containerWidth = Math.min(stageEl.clientWidth || 780, 780);
 
   for (const pageMeta of pdfSession.pages) {
-    const pageAspect = pageMeta.heightPt / pageMeta.widthPt;
     const frame = document.createElement('div');
     frame.className = 'page-frame';
     frame.dataset.pageIndex = String(pageMeta.pageIndex);
@@ -290,7 +500,6 @@ function renderPdfStage(stageEl: HTMLElement): void {
     badge.textContent = `Page ${pageMeta.pageNumber} / ${pdfSession.numPages}`;
     frame.appendChild(badge);
 
-    // Click/tap page to place stamp
     frame.addEventListener('click', (event) => {
       if ((event.target as HTMLElement).closest('.stamp-overlay')) return;
       const rect = frame.getBoundingClientRect();
@@ -300,153 +509,17 @@ function renderPdfStage(stageEl: HTMLElement): void {
       void placeStampOnPage(pageMeta.pageIndex, nx, ny);
     });
 
-    // Render stamps on this page
-    const pageStamps = placedStamps.filter((s) => s.pageIndex === pageMeta.pageIndex);
-    for (const stamp of pageStamps) {
-      const box = computePdfOverlayBox(
-        stamp.normCenterX,
-        stamp.normCenterY,
-        stamp.sizeValue,
-        aspectRatio,
-        pageMeta.widthPt,
-        pageMeta.heightPt,
-      );
-
-      const overlay = document.createElement('div');
-      overlay.className = `stamp-overlay${stamp.id === selectedStampId ? ' selected' : ''}`;
-      overlay.tabIndex = 0;
-      overlay.setAttribute('role', 'button');
-      overlay.setAttribute(
-        'aria-label',
-        `Stamp ${stamp.dateLabel} on page ${pageMeta.pageNumber}. Drag or use arrow keys to move.`,
-      );
-      overlay.style.left = `${box.leftFrac * 100}%`;
-      overlay.style.top = `${box.topFrac * 100}%`;
-      overlay.style.width = `${box.widthFrac * 100}%`;
-      overlay.style.height = `${box.heightFrac * 100}%`;
-
-      const img = document.createElement('img');
-      const cached = renderCache.getCached(`${savedStamp.updatedAt}`, stamp.dateLabel);
-      if (cached) {
-        img.src = cached.objectUrl;
-      } else {
-        void renderCache
-          .getOrRender(`${savedStamp.updatedAt}`, savedStamp.svgText, stamp.dateLabel)
-          .then((res) => {
-            img.src = res.objectUrl;
-          });
-      }
-      img.alt = '';
-      overlay.appendChild(img);
-
-      const tag = document.createElement('span');
-      tag.className = 'stamp-date-tag';
-      tag.textContent = stamp.dateLabel;
-      overlay.appendChild(tag);
-
-      // Pointer drag (prevents page scroll via touch-action: none + capture)
-      let dragging = false;
-      let moved = false;
-      let startX = 0;
-      let startY = 0;
-      let startCenterX = stamp.normCenterX;
-      let startCenterY = stamp.normCenterY;
-      let preDragSnapshot: PlacedStamp[] | null = null;
-
-      overlay.addEventListener('pointerdown', (e) => {
-        if (e.pointerType === 'mouse' && e.button !== 0) return;
-        e.stopPropagation();
-        selectedStampId = stamp.id;
-        preDragSnapshot = placedStamps.map((s) => ({ ...s }));
-        startX = e.clientX;
-        startY = e.clientY;
-        startCenterX = stamp.normCenterX;
-        startCenterY = stamp.normCenterY;
-        dragging = true;
-        moved = false;
-        overlay.setPointerCapture(e.pointerId);
-      });
-
-      overlay.addEventListener('pointermove', (e) => {
-        if (!dragging || !overlay.hasPointerCapture(e.pointerId)) return;
-        const rect = frame.getBoundingClientRect();
-        if (rect.width <= 0 || rect.height <= 0) return;
-        const dx = e.clientX - startX;
-        const dy = e.clientY - startY;
-        if (!moved && Math.hypot(dx, dy) < 3) return;
-        moved = true;
-        overlay.classList.add('dragging');
-        stamp.normCenterX = clamp(startCenterX + dx / rect.width, 0.02, 0.98);
-        stamp.normCenterY = clamp(startCenterY + dy / rect.height, 0.02, 0.98);
-
-        const updatedBox = computePdfOverlayBox(
-          stamp.normCenterX,
-          stamp.normCenterY,
-          stamp.sizeValue,
-          aspectRatio,
-          pageMeta.widthPt,
-          pageMeta.heightPt,
-        );
-        overlay.style.left = `${updatedBox.leftFrac * 100}%`;
-        overlay.style.top = `${updatedBox.topFrac * 100}%`;
-      });
-
-      const endDrag = () => {
-        if (!dragging) return;
-        dragging = false;
-        overlay.classList.remove('dragging');
-        if (moved && preDragSnapshot) {
-          undoStack.push(preDragSnapshot);
-          if (undoStack.length > 50) undoStack.shift();
-          announce(`Moved stamp dated ${stamp.dateLabel}`);
-        } else {
-          renderApp();
-        }
-        preDragSnapshot = null;
-      };
-
-      overlay.addEventListener('pointerup', endDrag);
-      overlay.addEventListener('pointercancel', endDrag);
-      overlay.addEventListener('lostpointercapture', endDrag);
-
-      overlay.addEventListener('click', (e) => {
-        e.stopPropagation();
-      });
-
-      overlay.addEventListener('keydown', (e) => {
-        const step = e.shiftKey ? 0.002 : 0.01;
-        let dx = 0;
-        let dy = 0;
-        if (e.key === 'ArrowLeft') dx = -step;
-        else if (e.key === 'ArrowRight') dx = step;
-        else if (e.key === 'ArrowUp') dy = -step;
-        else if (e.key === 'ArrowDown') dy = step;
-        else if (e.key === 'Delete' || e.key === 'Backspace') {
-          e.preventDefault();
-          selectedStampId = stamp.id;
-          deleteSelectedStamp();
-          return;
-        } else {
-          return;
-        }
-        e.preventDefault();
-        pushUndoSnapshot();
-        stamp.normCenterX = clamp(stamp.normCenterX + dx, 0.02, 0.98);
-        stamp.normCenterY = clamp(stamp.normCenterY + dy, 0.02, 0.98);
-        announce(`Moved stamp dated ${stamp.dateLabel}`);
-        renderApp();
-      });
-
-      frame.appendChild(overlay);
-    }
+    attachStampOverlays(
+      frame,
+      pageMeta.pageIndex,
+      pageMeta.widthPt,
+      pageMeta.heightPt,
+      `page ${pageMeta.pageNumber}`,
+    );
 
     stageEl.appendChild(frame);
-
-    // Ensure aspect height holds cleanly even before canvas paints
-    void pageAspect;
   }
 
-  // Visible-page lazy renderer + distant-page memory eviction
   pageObserver = new IntersectionObserver(
     (entries) => {
       for (const entry of entries) {
@@ -463,7 +536,6 @@ function renderPdfStage(stageEl: HTMLElement): void {
             void renderPdfPageToCanvas(pageMeta, canvas, width);
           }
         } else if (renderedPages.has(pageIndex)) {
-          // Evict distant offscreen canvases to protect low-RAM phones on long PDFs
           const viewportMid = window.innerHeight / 2;
           const rect = entry.boundingClientRect;
           if (Math.abs(rect.top + rect.height / 2 - viewportMid) > window.innerHeight * 3) {
@@ -480,10 +552,41 @@ function renderPdfStage(stageEl: HTMLElement): void {
   stageEl.querySelectorAll<HTMLElement>('.page-frame').forEach((el) => pageObserver?.observe(el));
 }
 
+function renderImageStage(stageEl: HTMLElement): void {
+  if (!imageSession || !savedStamp) return;
+
+  const frame = document.createElement('div');
+  frame.className = 'page-frame';
+  frame.dataset.pageIndex = '0';
+  frame.style.aspectRatio = `${imageSession.width} / ${imageSession.height}`;
+
+  const img = document.createElement('img');
+  img.className = 'doc-image';
+  img.src = imageSession.objectUrl;
+  img.alt = currentDoc?.name || 'Opened image';
+  frame.appendChild(img);
+
+  frame.addEventListener('click', (event) => {
+    if ((event.target as HTMLElement).closest('.stamp-overlay')) return;
+    const rect = frame.getBoundingClientRect();
+    if (rect.width <= 0 || rect.height <= 0) return;
+    const nx = (event.clientX - rect.left) / rect.width;
+    const ny = (event.clientY - rect.top) / rect.height;
+    void placeStampOnPage(0, nx, ny);
+  });
+
+  attachStampOverlays(frame, 0, imageSession.width, imageSession.height, 'image');
+  stageEl.appendChild(frame);
+}
+
 function renderApp(): void {
   const dateLabel = formatStampDate(selectedDateIso);
   const selectedStamp = getSelectedStamp();
-  const activeMm = selectedStamp ? selectedStamp.sizeValue : defaultPdfMm;
+  const isImage = currentDoc?.kind === 'image';
+  const sliderMin = isImage ? MIN_IMAGE_PCT : MIN_STAMP_MM;
+  const sliderMax = isImage ? MAX_IMAGE_PCT : MAX_STAMP_MM;
+  const sliderUnit = isImage ? '%' : ' mm';
+  const activeSize = selectedStamp ? selectedStamp.sizeValue : getDefaultSizeForCurrentDoc();
   const showShare = currentDoc !== null && canShareFilesInBrowser(currentDoc.mimeType);
 
   appRoot.innerHTML = `
@@ -552,7 +655,7 @@ function renderApp(): void {
                   </div>
                 </section>
               </div>`
-            : `<p class="stage-hint">Tap a page to place the stamp (${esc(dateLabel)}). Drag to move.</p>
+            : `<p class="stage-hint">Tap the ${isImage ? 'image' : 'page'} to place the stamp (${esc(dateLabel)}). Drag to move.</p>
                <div id="document-stage" class="document-stage"></div>`
         }
       </main>
@@ -562,8 +665,8 @@ function renderApp(): void {
           ? `<footer class="bottom-dock">
               <div class="dock-row">
                 <div class="slider-wrap">
-                  <label for="size-slider">Size: <span id="size-readout">${activeMm} mm</span></label>
-                  <input id="size-slider" type="range" min="${MIN_STAMP_MM}" max="${MAX_STAMP_MM}" step="1" value="${activeMm}" />
+                  <label for="size-slider">Size: <span id="size-readout">${activeSize}${sliderUnit}</span></label>
+                  <input id="size-slider" type="range" min="${sliderMin}" max="${sliderMax}" step="1" value="${activeSize}" />
                 </div>
                 <div class="topbar-actions">
                   <button id="save-btn" type="button" class="btn btn-primary" ${placedStamps.length === 0 || isExporting ? 'disabled' : ''}>
@@ -633,30 +736,29 @@ function renderApp(): void {
   });
 
   slider?.addEventListener('input', () => {
-    const mm = Number(slider.value);
-    defaultPdfMm = mm;
-    if (sizeReadout) sizeReadout.textContent = `${mm} mm`;
+    const val = Number(slider.value);
+    if (isImage) defaultImagePct = val;
+    else defaultPdfMm = val;
+    if (sizeReadout) sizeReadout.textContent = `${val}${sliderUnit}`;
 
     const sel = getSelectedStamp();
-    if (sel && pdfSession && savedStamp) {
+    if (sel && savedStamp) {
       if (!sliderUndoCaptured) {
         pushUndoSnapshot();
         sliderUndoCaptured = true;
       }
-      sel.sizeValue = mm;
-      // Live resize DOM overlay without rebuilding entire document stage
+      sel.sizeValue = val;
       const frame = appRoot.querySelector<HTMLElement>(`.page-frame[data-page-index="${sel.pageIndex}"]`);
       const overlay = frame?.querySelector<HTMLElement>('.stamp-overlay.selected');
-      const pageMeta = pdfSession.pages[sel.pageIndex];
-      if (overlay && pageMeta) {
-        const box = computePdfOverlayBox(
-          sel.normCenterX,
-          sel.normCenterY,
-          mm,
-          savedStamp.viewBoxHeight / savedStamp.viewBoxWidth,
-          pageMeta.widthPt,
-          pageMeta.heightPt,
-        );
+      const dims = isImage
+        ? imageSession && { w: imageSession.width, h: imageSession.height }
+        : pdfSession?.pages[sel.pageIndex] && {
+            w: pdfSession.pages[sel.pageIndex].widthPt,
+            h: pdfSession.pages[sel.pageIndex].heightPt,
+          };
+
+      if (overlay && dims) {
+        const box = computeOverlayBoxForCurrentDoc(sel, dims.w, dims.h);
         overlay.style.left = `${box.leftFrac * 100}%`;
         overlay.style.top = `${box.topFrac * 100}%`;
         overlay.style.width = `${box.widthFrac * 100}%`;
@@ -674,8 +776,9 @@ function renderApp(): void {
   });
 
   const stage = appRoot.querySelector<HTMLElement>('#document-stage');
-  if (stage && currentDoc?.kind === 'pdf') {
-    renderPdfStage(stage);
+  if (stage) {
+    if (currentDoc?.kind === 'pdf') renderPdfStage(stage);
+    else if (currentDoc?.kind === 'image') renderImageStage(stage);
   }
 }
 
