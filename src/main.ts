@@ -25,6 +25,7 @@ import {
   type LoadedPdfSession,
 } from './lib/pdf-engine';
 import { getSavedStamp, removeStamp, saveStamp } from './lib/stamp-store';
+import { registerOfflinePwa } from './lib/pwa';
 import { inspectStampSvg, StampRenderCache } from './lib/stamp-svg';
 import type { OpenedDocument, PlacedStamp, SavedStampRecord } from './types';
 
@@ -783,6 +784,12 @@ function renderApp(): void {
 }
 
 async function init(): Promise<void> {
+  registerOfflinePwa(() => {
+    if (!bannerMessage) {
+      bannerMessage = { kind: 'info', text: 'Ready to work offline.' };
+      renderApp();
+    }
+  });
   savedStamp = await getSavedStamp();
   if (savedStamp) {
     await refreshStampPreview();
